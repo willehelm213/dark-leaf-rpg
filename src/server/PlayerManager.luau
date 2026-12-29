@@ -1,5 +1,10 @@
 --!strict
--- Gerencia perfil, escalonamento de atributos, Grimório 3D flutuante, Forma/Modo (V), Patentes e Modo História
+-- Dark Leaf: Sea of Clover — PlayerManager (Blox Fruits Progression + Real 3D Asset Loadout)
+-- • Nível 1 -> 700, 4 Atributos (Melee, Defense, Sword, Grimoire), Yul, Giros, Spawn Island
+-- • Maestria Individual (1 -> 300) por Estilo de Luta, Grimório e Espada (destrava Z, F, X, C, V)
+-- • Hotbar 4 Slots: [1] Estilo de Luta, [2] Grimório, [3] Espada, [4] Vassoura Mágica 3D
+-- • Conecta Meshes 3D reais da Creator Store / IA (VFXSwordPack, DemonSlayerGreatsword, MagicGrimoireBook,
+--   SpiritWings, DemonWing, MagicBroomMesh e Auras completas de VFXPack1) via WeldConstraint (compatível com AnimationConstraint!)
 
 local DataStoreService = game:GetService("DataStoreService")
 local Players = game:GetService("Players")
@@ -10,11 +15,15 @@ local Config = require(ReplicatedStorage:WaitForChild("DarkLeafShared"):WaitForC
 local PlayerManager = {}
 
 export type StatBlock = {
-	STR: number,
-	MAG: number,
-	MANA: number,
-	VIT: number,
-	AGI: number,
+	Melee: number,
+	Defense: number,
+	Sword: number,
+	Grimoire: number,
+}
+
+export type MasteryTrack = {
+	Level: number,
+	XP: number,
 }
 
 export type PlayerProfile = {
@@ -22,33 +31,49 @@ export type PlayerProfile = {
 	XP: number,
 	Yul: number,
 	Spins: number,
-	MeritStars: number,
-	RankIndex: number,
 	StatPoints: number,
 	Stats: StatBlock,
-	GrimoireId: string?, -- nil até despertar na Torre dos Grimórios!
+	HomeRegion: string,
+	StoryChapter: number,
+	HasPickedStarter: boolean,
+
+	EquippedStyle: string,
+	OwnedStyles: { [string]: boolean },
+	GrimoireId: string?,
 	UnlockedGrimoires: { [string]: boolean },
-	EquippedArtifact: string,
-	OwnedArtifacts: { [string]: boolean },
-	ChapterIndex: number,
-	StepIndex: number,
-	StepProgress: number,
-	StoryCompleted: boolean,
+	EquippedSword: string,
+	OwnedSwords: { [string]: boolean },
+	EquippedAccessory: string?,
+	OwnedAccessories: { [string]: boolean },
+
+	Mastery: { [string]: MasteryTrack },
+	HasManaSkin: boolean,
+	HasKiSensing: boolean,
+	HasManaStep: boolean,
+
+	ActiveQuestId: string?,
+	QuestProgress: number,
 }
 
 export type LiveSession = {
-	CurrentMana: number,
+	ActiveSlot: number, -- 1 = Estilo, 2 = Grimório, 3 = Espada, 4 = Vassoura
+	CurrentEnergy: number,
+	ManaSkinActive: boolean,
+	KiActive: boolean,
+	KiDodgesLeft: number,
+	LastKiRechargeAt: number,
 	TransformActive: boolean,
 	TransformEndsAt: number,
 	TransformCooldownEndsAt: number,
+	FlightActive: boolean,
 	IsSprinting: boolean,
-	IsBlocking: boolean,
-	BlockStartedAt: number,
+	ComboCount: number,
+	LastM1Time: number,
 }
 
 local store: DataStore? = nil
 pcall(function()
-	store = DataStoreService:GetDataStore("DarkLeaf_Profile_v1")
+	store = DataStoreService:GetDataStore("DarkLeaf_CloverContinent_v1")
 end)
 
 local profiles: { [Player]: PlayerProfile } = {}
@@ -57,51 +82,6 @@ local liveSessions: { [Player]: LiveSession } = {}
 local stateRemote: RemoteEvent? = nil
 local notifyRemote: RemoteEvent? = nil
 local vfxRemote: RemoteEvent? = nil
-local dialogueRemote: RemoteEvent? = nil
-
-function PlayerManager.Init(remotes: Folder)
-	stateRemote = remotes:WaitForChild("StateSync") :: RemoteEvent
-	notifyRemote = remotes:WaitForChild("Notification") :: RemoteEvent
-	vfxRemote = remotes:WaitForChild("SpellVFX") :: RemoteEvent
-	dialogueRemote = remotes:WaitForChild("Dialogue") :: RemoteEvent
-
-	-- Loop de regeneração de Mana, Vida e controle de duração do Modo (V)
-	task.spawn(function()
-		while true do
-			task.wait(0.5)
-			local now = os.clock()
-			for _, player in ipairs(Players:GetPlayers()) do
-				local prof = profiles[player]
-				local live = liveSessions[player]
-				if prof and live then
-					-- Verifica expiração da Transformação (V)
-					if live.TransformActive and now >= live.TransformEndsAt then
-						live.TransformActive = false
-						PlayerManager.RefreshCharacterVisuals(player)
-						PlayerManager.RefreshMovementSpeed(player)
-						PlayerManager.Notify(player, "Sua transformação encerrou.", Color3.fromRGB(200, 205, 220))
-					end
-
-					local computed = PlayerManager.ComputeStats(player)
-					-- Regeneração de Mana / Energia Anti-Mágica
-					if live.CurrentMana < computed.MaxMana then
-						live.CurrentMana = math.min(computed.MaxMana, live.CurrentMana + computed.ManaRegen * 0.5)
-					end
-
-					-- Regeneração leve de Vida fora da morte
-					local char = player.Character
-					local hum = char and char:FindFirstChildOfClass("Humanoid")
-					if hum and hum.Health > 0 and hum.Health < hum.MaxHealth then
-						local hpRegen = math.max(1, math.floor(computed.MaxHP * 0.012))
-						hum.Health = math.min(hum.MaxHealth, hum.Health + hpRegen)
-					end
-
-					PlayerManager.SyncManaQuick(player, computed.MaxMana)
-				end
-			end
-		end
-	end)
-end
 
 local function defaultProfile(): PlayerProfile
 	return {
@@ -109,24 +89,36 @@ local function defaultProfile(): PlayerProfile
 		XP = 0,
 		Yul = Config.StartingYul,
 		Spins = Config.StartingSpins,
-		MeritStars = 0,
-		RankIndex = 1,
 		StatPoints = 3,
 		Stats = {
-			STR = 1,
-			MAG = 1,
-			MANA = 1,
-			VIT = 1,
-			AGI = 1,
+			Melee = 1,
+			Defense = 1,
+			Sword = 1,
+			Grimoire = 1,
 		},
+		HomeRegion = "HageVillage",
+		StoryChapter = 1,
+		HasPickedStarter = false,
+
+		EquippedStyle = "hage_brawl",
+		OwnedStyles = { hage_brawl = true },
 		GrimoireId = nil,
 		UnlockedGrimoires = {},
-		EquippedArtifact = "wooden_staff",
-		OwnedArtifacts = { wooden_staff = true },
-		ChapterIndex = 1,
-		StepIndex = 1,
-		StepProgress = 0,
-		StoryCompleted = false,
+		EquippedSword = "rusty_blade",
+		OwnedSwords = { rusty_blade = true },
+		EquippedAccessory = nil,
+		OwnedAccessories = {},
+
+		Mastery = {
+			["Style_hage_brawl"] = { Level = 1, XP = 0 },
+			["Sword_rusty_blade"] = { Level = 1, XP = 0 },
+		},
+		HasManaSkin = false,
+		HasKiSensing = false,
+		HasManaStep = false,
+
+		ActiveQuestId = nil,
+		QuestProgress = 0,
 	}
 end
 
@@ -140,106 +132,427 @@ end
 
 function PlayerManager.Notify(player: Player, msg: string, color: Color3?)
 	if notifyRemote then
-		notifyRemote:FireClient(player, msg, color or Color3.fromRGB(255, 220, 95))
+		notifyRemote:FireClient(player, msg, color or Color3.fromRGB(255, 220, 85))
 	end
 end
 
-function PlayerManager.ShowDialogue(player: Player, speaker: string, text: string)
-	if dialogueRemote then
-		dialogueRemote:FireClient(player, speaker, text)
+function PlayerManager.GetMastery(prof: PlayerProfile, category: string, itemId: string): MasteryTrack
+	local key = category .. "_" .. itemId
+	if not prof.Mastery[key] then
+		prof.Mastery[key] = { Level = 1, XP = 0 }
 	end
+	return prof.Mastery[key]
+end
+
+function PlayerManager.GetActiveItemInfo(prof: PlayerProfile, slot: number): (string, string, number)
+	if slot == 1 then
+		local tr = PlayerManager.GetMastery(prof, "Style", prof.EquippedStyle)
+		return "Style", prof.EquippedStyle, tr.Level
+	elseif slot == 2 and prof.GrimoireId then
+		local tr = PlayerManager.GetMastery(prof, "Grimoire", prof.GrimoireId)
+		return "Grimoire", prof.GrimoireId, tr.Level
+	elseif slot == 3 then
+		local tr = PlayerManager.GetMastery(prof, "Sword", prof.EquippedSword)
+		return "Sword", prof.EquippedSword, tr.Level
+	end
+	return "Broom", "magic_broom", 1
 end
 
 -- =========================================================
--- FÓRMULAS DE ESCALONAMENTO DE PODER
+-- ESCALONAMENTO DE PODER ESTILO BLOX FRUITS (Nv. 1 -> 700)
 -- =========================================================
 function PlayerManager.ComputeStats(player: Player)
 	local prof = profiles[player]
 	local live = liveSessions[player]
 	if not prof then
 		return {
-			MaxHP = 110,
-			MaxMana = 100,
-			ManaRegen = 10,
-			EffectiveSTR = 12,
-			EffectiveMAG = 12,
-			CritChance = 0.10,
-			CritMult = 1.55,
+			MaxHP = 150,
+			MaxEnergy = 120,
+			EnergyRegen = 14,
+			MeleePower = 18,
+			SwordPower = 18,
+			GrimoirePower = 18,
+			CritChance = 0.12,
+			CritMult = 1.60,
 			CooldownMult = 1.0,
 			DefenseMult = 1.0,
-			WalkSpeed = 17,
-			VisualScale = 1.0,
-			RankMult = 1.0,
-			TransformMult = 1.0,
+			LifeSteal = 0,
+			WalkSpeed = 19,
+			AirJumps = 2,
 		}
 	end
 
-	local rank = Config.Ranks[prof.RankIndex] or Config.Ranks[1]
-	local art = Config.ArtifactsById[prof.EquippedArtifact] or Config.Artifacts[1]
+	local s = prof.Stats
+	local acc = if prof.EquippedAccessory then Config.Accessories[prof.EquippedAccessory] else nil
 	local grim = if prof.GrimoireId then Config.Grimoires[prof.GrimoireId] else nil
 
-	local s = prof.Stats
-	local lvl = prof.Level
+	local bonusHP = if acc then acc.BonusHP else 0
+	local meleeMult = 1.0 + (if acc then acc.MeleeMult else 0)
+	local swordMult = 1.0 + (if acc then acc.SwordMult else 0)
+	local grimMult = 1.0 + (if acc then acc.GrimoireMult else 0)
+	local cdr = if acc then acc.CooldownReduction else 0
+	local lifeSteal = if acc then acc.LifeSteal else 0
+	local accSpeed = if acc then acc.SpeedBonus else 0
 
-	local rankMult = rank.PowerMult
-	local transformMult = 1.0
-	local transformSpeed = 0
-	if live and live.TransformActive and grim then
-		transformMult = grim.TransformDamageMult
-		transformSpeed = grim.TransformSpeedBonus
+	local manaSkinMult = if (live and live.ManaSkinActive) then (1.0 + Config.UniversalAbilities.ManaSkin.DamageBonus) else 1.0
+	local transformMult = if (live and live.TransformActive and grim) then grim.TransformDamageMult else 1.0
+	local transformSpeed = if (live and live.TransformActive and grim) then grim.TransformSpeedBonus else 0
+
+	if live and live.TransformActive and prof.GrimoireId == "AntiMagic5Leaf" then
+		lifeSteal += 0.10
 	end
 
-	local maxHP = math.floor((115 + (lvl - 1) * 20 + s.VIT * 26 + rank.BonusHP) * (1 + (prof.RankIndex - 1) * 0.08))
-	local maxMana = math.floor(100 + (lvl - 1) * 9 + s.MANA * 24 + rank.BonusMana)
-	local manaRegen = 9 + s.MANA * 1.5 + lvl * 0.4
+	local maxHP = math.floor(135 + prof.Level * 12 + s.Defense * 22 + bonusHP)
+	local maxEnergy = math.floor(110 + prof.Level * 5 + s.Melee * 14 + s.Grimoire * 8)
+	local energyRegen = math.floor(12 + s.Melee * 0.8 + prof.Level * 0.25)
 	if prof.GrimoireId == "AntiMagic5Leaf" then
-		manaRegen *= 1.5
-	end
-	if live and live.TransformActive then
-		manaRegen *= 1.35
+		energyRegen = math.floor(energyRegen * 1.55)
 	end
 
-	local effSTR = (11 + (lvl - 1) * 2.4 + s.STR * 4.5 + art.BonusSTR) * rankMult * transformMult
-	local effMAG = (11 + (lvl - 1) * 2.4 + s.MAG * 4.8 + art.BonusMAG) * rankMult * transformMult
+	local meleePower = math.floor((14 + s.Melee * 4.2 + prof.Level * 1.1) * meleeMult * manaSkinMult * transformMult)
+	local swordPower = math.floor((14 + s.Sword * 4.4 + prof.Level * 1.1) * swordMult * manaSkinMult * transformMult)
+	local grimPower = math.floor((14 + s.Grimoire * 4.6 + prof.Level * 1.1) * grimMult * manaSkinMult * transformMult)
 
-	local critChance = math.clamp(0.10 + s.AGI * 0.006, 0.10, 0.65)
-	local critMult = 1.55 + math.min(0.70, s.AGI * 0.006)
-	local cdr = math.clamp(s.AGI * 0.0035, 0, 0.30)
-	local defenseReduction = math.clamp(s.VIT * 0.004, 0, 0.48)
-	if live and live.TransformActive and prof.GrimoireId == "Darkness" then
-		defenseReduction = math.clamp(defenseReduction + 0.15, 0, 0.60)
+	local critChance = 0.12 + (if (live and live.KiActive) then Config.UniversalAbilities.KiSensing.CritBonus else 0)
+	local defReduction = math.clamp(s.Defense * 0.0006, 0, 0.35)
+	if live and live.ManaSkinActive then
+		defReduction = math.clamp(defReduction + Config.UniversalAbilities.ManaSkin.DefenseBonus, 0, 0.60)
+	end
+	if prof.GrimoireId == "AntiMagic5Leaf" then
+		defReduction = math.clamp(defReduction + 0.15, 0, 0.68)
 	end
 
-	local sprintBonus = if (live and live.IsSprinting) then 9 else 0
-	local walkSpeed = 17 + math.min(14, s.AGI * 0.18) + transformSpeed + sprintBonus
-	if live and live.IsBlocking then
-		walkSpeed = 8
-	end
-	local visualScale = 1.0 + math.min(0.75, (lvl / 170) + (prof.RankIndex - 1) * 0.07)
+	local sprintBonus = if (live and live.IsSprinting) then 10 else 0
+	local walkSpeed = 19 + accSpeed + transformSpeed + sprintBonus
+	local airJumps = if prof.HasManaStep
+		then Config.UniversalAbilities.ManaStep.UpgradedAirJumps
+		else Config.UniversalAbilities.ManaStep.BaseAirJumps
 
 	return {
 		MaxHP = maxHP,
-		MaxMana = maxMana,
-		ManaRegen = math.floor(manaRegen),
-		EffectiveSTR = math.floor(effSTR),
-		EffectiveMAG = math.floor(effMAG),
+		MaxEnergy = maxEnergy,
+		EnergyRegen = energyRegen,
+		MeleePower = meleePower,
+		SwordPower = swordPower,
+		GrimoirePower = grimPower,
 		CritChance = critChance,
-		CritMult = critMult,
-		CooldownMult = 1.0 - cdr,
-		DefenseMult = 1.0 - defenseReduction,
+		CritMult = 1.65,
+		CooldownMult = math.clamp(1.0 - cdr, 0.65, 1.0),
+		DefenseMult = 1.0 - defReduction,
+		LifeSteal = lifeSteal,
 		WalkSpeed = walkSpeed,
-		VisualScale = visualScale,
-		RankMult = rankMult,
-		TransformMult = transformMult,
+		AirJumps = airJumps,
 	}
 end
 
-function PlayerManager.SyncManaQuick(player: Player, maxMana: number)
+-- =========================================================
+-- CONEXÃO DE ASSETS 3D REAIS NO AVATAR (WeldConstraint — R15 AnimationConstraint Safe!)
+-- =========================================================
+local function getAssetsRoot(): Folder?
+	return ReplicatedStorage:FindFirstChild("DarkLeafAssets") :: Folder?
+end
+
+local function weldTemplateToLimb(
+	template: Instance?,
+	limb: BasePart,
+	offsetCF: CFrame,
+	scaleFactor: number?,
+	tintColor: Color3?,
+	container: Instance
+): Instance?
+	if not template then
+		return nil
+	end
+	local clone = template:Clone()
+	for _, d in ipairs(clone:GetDescendants()) do
+		if d:IsA("LuaSourceContainer") then
+			d:Destroy()
+		end
+	end
+
+	if clone:IsA("Accessory") then
+		local h = clone:FindFirstChild("Handle")
+		if h and h:IsA("BasePart") then
+			local m = Instance.new("Model")
+			m.Name = clone.Name
+			h.Parent = m
+			clone:Destroy()
+			clone = m
+		else
+			clone:Destroy()
+			return nil
+		end
+	elseif clone:IsA("BasePart") then
+		local m = Instance.new("Model")
+		m.Name = clone.Name
+		clone.Parent = m
+		clone = m
+	end
+
+	if not clone:IsA("Model") then
+		clone:Destroy()
+		return nil
+	end
+
+	if scaleFactor and math.abs(scaleFactor - 1) > 0.01 then
+		pcall(function()
+			clone:ScaleTo(clone:GetScale() * scaleFactor)
+		end)
+	end
+
+	clone:PivotTo(limb.CFrame * offsetCF)
+	clone.Parent = container
+
+	for _, d in ipairs(clone:GetDescendants()) do
+		if d:IsA("BasePart") then
+			d.Anchored = false
+			d.CanCollide = false
+			d.CanQuery = false
+			d.CanTouch = false
+			d.Massless = true
+			if tintColor then
+				d.Color = tintColor
+			end
+			local wc = Instance.new("WeldConstraint")
+			wc.Part0 = limb
+			wc.Part1 = d
+			wc.Parent = d
+		elseif d:IsA("ParticleEmitter") and tintColor then
+			d.Color = ColorSequence.new(tintColor)
+		end
+	end
+	return clone
+end
+
+local function attachAuraParticles(auraTemplate: Instance?, root: BasePart, tintColor: Color3?, container: Instance)
+	if not auraTemplate then
+		return
+	end
+	local holder = Instance.new("Part")
+	holder.Name = "TransformationAuraCore"
+	holder.Size = Vector3.new(1, 1, 1)
+	holder.Transparency = 1
+	holder.Anchored = false
+	holder.CanCollide = false
+	holder.CanQuery = false
+	holder.CanTouch = false
+	holder.Massless = true
+	holder.CFrame = root.CFrame
+	holder.Parent = container
+
+	local wc = Instance.new("WeldConstraint")
+	wc.Part0 = root
+	wc.Part1 = holder
+	wc.Parent = holder
+
+	for _, d in ipairs(auraTemplate:GetDescendants()) do
+		if d:IsA("ParticleEmitter") then
+			local pe = d:Clone()
+			pe.Enabled = true
+			if tintColor then
+				pe.Color = ColorSequence.new(tintColor)
+			end
+			pe.Parent = holder
+		elseif d:IsA("Attachment") then
+			local att = d:Clone()
+			for _, sub in ipairs(att:GetDescendants()) do
+				if sub:IsA("ParticleEmitter") then
+					sub.Enabled = true
+					if tintColor then
+						sub.Color = ColorSequence.new(tintColor)
+					end
+				end
+			end
+			att.Parent = holder
+		end
+	end
+
+	local pl = Instance.new("PointLight")
+	pl.Color = tintColor or Color3.fromRGB(255, 200, 90)
+	pl.Range = 22
+	pl.Brightness = 2.0
+	pl.Parent = holder
+end
+
+function PlayerManager.RefreshCharacterVisuals(player: Player)
+	local prof = profiles[player]
 	local live = liveSessions[player]
-	if live then
-		player:SetAttribute("CurrentMana", math.floor(live.CurrentMana))
-		player:SetAttribute("MaxMana", maxMana)
-		player:SetAttribute("TransformActive", live.TransformActive)
+	local char = player.Character
+	if not prof or not live or not char then
+		return
+	end
+
+	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local rightHand = (char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm") or root) :: BasePart?
+	local upperTorso = (char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso") or root) :: BasePart?
+	if not root or not rightHand or not upperTorso then
+		return
+	end
+
+	local oldGear = char:FindFirstChild("DarkLeafVisualGear")
+	if oldGear then
+		oldGear:Destroy()
+	end
+	local oldHl = char:FindFirstChild("DarkLeafBodyAura")
+	if oldHl then
+		oldHl:Destroy()
+	end
+
+	local gear = Instance.new("Folder")
+	gear.Name = "DarkLeafVisualGear"
+	gear.Parent = char
+
+	local assets = getAssetsRoot()
+	local vfxSwordsFolder = assets and assets:FindFirstChild("VFX") and assets.VFX:FindFirstChild("VFXSwordPack")
+		and assets.VFX.VFXSwordPack:FindFirstChild("Sword")
+	local weaponsFolder = assets and assets:FindFirstChild("Weapons")
+	local booksFolder = assets and assets:FindFirstChild("Books")
+	local wingsFolder = assets and assets:FindFirstChild("Wings")
+	local propsFolder = assets and assets:FindFirstChild("Props")
+	local aurasFolder = assets and assets:FindFirstChild("VFX") and assets.VFX:FindFirstChild("VFXPack1")
+		and assets.VFX.VFXPack1:FindFirstChild("Auras", true)
+
+	local grim = if prof.GrimoireId then Config.Grimoires[prof.GrimoireId] else nil
+
+	-- 1. Grimório 3D Real Flutuando Aberto ao lado do Jogador!
+	if grim and booksFolder then
+		local bookModel = booksFolder:FindFirstChild("MagicGrimoireBook")
+		local scale = if grim.Coverless then 1.15 else 0.78
+		local placedBook = weldTemplateToLimb(
+			bookModel,
+			root,
+			CFrame.new(2.55, 1.35, -1.05) * CFrame.Angles(math.rad(-22), math.rad(-28), math.rad(8)),
+			scale,
+			nil,
+			gear
+		)
+		if placedBook then
+			local bhl = Instance.new("Highlight")
+			bhl.FillColor = grim.PrimaryColor
+			bhl.FillTransparency = 0.78
+			bhl.OutlineColor = grim.PrimaryColor
+			bhl.OutlineTransparency = 0.15
+			bhl.Parent = placedBook
+		end
+	end
+
+	-- 2. Arma 3D / Vassoura 3D de acordo com o Slot Ativo [1, 2, 3, 4]
+	if live.ActiveSlot == 3 then
+		local swordAssetName = Config.SwordAssetMap[prof.EquippedSword] or "Iron_Sword"
+		local swordTemplate = vfxSwordsFolder and vfxSwordsFolder:FindFirstChild(swordAssetName)
+		weldTemplateToLimb(
+			swordTemplate,
+			rightHand,
+			CFrame.new(0, -0.15, -1.65) * CFrame.Angles(math.rad(-90), 0, 0),
+			0.95,
+			nil,
+			gear
+		)
+	elseif live.ActiveSlot == 2 and prof.GrimoireId == "AntiMagic5Leaf" then
+		-- Espada Matadora de Demônios (Demon-Slayer 3D Real!)
+		local demonSlayer = weaponsFolder and weaponsFolder:FindFirstChild("DemonSlayerGreatsword")
+		weldTemplateToLimb(
+			demonSlayer,
+			rightHand,
+			CFrame.new(0, -0.1, -2.4) * CFrame.Angles(math.rad(-90), math.rad(90), 0),
+			1.05,
+			nil,
+			gear
+		)
+	elseif live.ActiveSlot == 2 and prof.GrimoireId == "Darkness" then
+		-- Katana Sombria do Yami com Cursed Energy Smoke!
+		local darkKatana = vfxSwordsFolder and vfxSwordsFolder:FindFirstChild("Katana_Of_Deflection")
+		weldTemplateToLimb(
+			darkKatana,
+			rightHand,
+			CFrame.new(0, -0.15, -1.75) * CFrame.Angles(math.rad(-90), 0, 0),
+			0.95,
+			nil,
+			gear
+		)
+	elseif live.ActiveSlot == 4 or (live.FlightActive and live.ActiveSlot ~= 2) then
+		-- Vassoura Mágica 3D Real sob os pés do jogador!
+		local broom = propsFolder and propsFolder:FindFirstChild("MagicBroomMesh")
+		weldTemplateToLimb(
+			broom,
+			root,
+			CFrame.new(0, -2.35, 0.2),
+			2.45,
+			nil,
+			gear
+		)
+	end
+
+	-- 3. Transformações Fieis ao Anime [V]: Asas 3D Reais + Auras de Partículas VFXPack1!
+	if live.TransformActive and grim then
+		local spiritWings = wingsFolder and wingsFolder:FindFirstChild("SpiritWings")
+		local demonWing = wingsFolder and wingsFolder:FindFirstChild("DemonWing")
+
+		if grim.Id == "AntiMagic5Leaf" then
+			-- BLACK ASTA (Devil Union): Asa Demoníaca 3D Negra/Carmesim + Aura Flamejante Sombria!
+			weldTemplateToLimb(
+				demonWing or spiritWings,
+				upperTorso,
+				CFrame.new(1.35, 0.55, 0.85) * CFrame.Angles(0, math.rad(-25), math.rad(-12)),
+				1.25,
+				Color3.fromRGB(22, 12, 20),
+				gear
+			)
+			attachAuraParticles(aurasFolder and aurasFolder:FindFirstChild("Fire-Aura-01"), root, Color3.fromRGB(225, 22, 50), gear)
+		elseif grim.Id == "Wind4Leaf" then
+			-- YUNO SPIRIT DIVE: Asa Espiritual 3D Esmeralda + Aura de Mana de Sylph!
+			weldTemplateToLimb(
+				spiritWings,
+				upperTorso,
+				CFrame.new(0, 0.65, 0.9),
+				1.15,
+				Color3.fromRGB(70, 250, 155),
+				gear
+			)
+			attachAuraParticles(aurasFolder and aurasFolder:FindFirstChild("RNG-Aura-01"), root, Color3.fromRGB(70, 250, 155), gear)
+		elseif grim.Id == "Water" then
+			-- NOELLE VALKYRIE DRESS: Asas Aquáticas 3D + Aura de Água!
+			weldTemplateToLimb(
+				spiritWings,
+				upperTorso,
+				CFrame.new(0, 0.65, 0.9),
+				1.1,
+				Color3.fromRGB(65, 175, 255),
+				gear
+			)
+			attachAuraParticles(aurasFolder and aurasFolder:FindFirstChild("Water-Aura-01"), root, Color3.fromRGB(75, 185, 255), gear)
+		elseif grim.Id == "Fire" then
+			-- ESPÍRITO DA SALAMANDRA: Asas Dracônicas de Fogo + Fire-Aura-01!
+			weldTemplateToLimb(
+				spiritWings,
+				upperTorso,
+				CFrame.new(0, 0.65, 0.9),
+				1.2,
+				Color3.fromRGB(255, 110, 30),
+				gear
+			)
+			attachAuraParticles(aurasFolder and aurasFolder:FindFirstChild("Fire-Aura-01"), root, Color3.fromRGB(255, 115, 35), gear)
+		else
+			-- Ceranos (Relâmpago) / Zona de Mana (Trevas) / Chrono Anastasis (Tempo)
+			attachAuraParticles(aurasFolder and aurasFolder:FindFirstChild("RNG-Aura-03"), root, grim.PrimaryColor, gear)
+		end
+
+		local tfHl = Instance.new("Highlight")
+		tfHl.Name = "DarkLeafBodyAura"
+		tfHl.FillColor = grim.PrimaryColor
+		tfHl.FillTransparency = if grim.Id == "AntiMagic5Leaf" then 0.58 else 0.72
+		tfHl.OutlineColor = grim.PrimaryColor
+		tfHl.OutlineTransparency = 0.05
+		tfHl.Parent = char
+	elseif live.ManaSkinActive then
+		-- Mana Skin [J] (Buso Haki): contorno energético de mana condensada!
+		local msHl = Instance.new("Highlight")
+		msHl.Name = "DarkLeafBodyAura"
+		msHl.FillColor = if grim then grim.PrimaryColor else Color3.fromRGB(95, 215, 255)
+		msHl.FillTransparency = 0.86
+		msHl.OutlineColor = if grim then grim.PrimaryColor else Color3.fromRGB(95, 215, 255)
+		msHl.OutlineTransparency = 0.15
+		msHl.Parent = char
 	end
 end
 
@@ -252,390 +565,288 @@ function PlayerManager.RefreshMovementSpeed(player: Player)
 	end
 end
 
--- =========================================================
--- VISUAL 3D: GRIMÓRIO FLUTUANTE, ESPADAS E FORMA/MODO (V)
--- =========================================================
-function PlayerManager.BuildWeaponTool(prof: PlayerProfile): Tool
-	local art = Config.ArtifactsById[prof.EquippedArtifact] or Config.Artifacts[1]
-	local grim = if prof.GrimoireId then Config.Grimoires[prof.GrimoireId] else nil
-
-	local toolName = art.Name
-	local bladeColor = art.Color
-	local bladeLength = 3.8
-	local bladeWidth = 0.45
-	local bladeMat = Enum.Material.Metal
-
-	if prof.GrimoireId == "AntiMagic5Leaf" then
-		toolName = "Espada Matadora de Demônios"
-		bladeColor = Color3.fromRGB(22, 18, 24)
-		bladeLength = 5.4
-		bladeWidth = 1.25
-		bladeMat = Enum.Material.Slate
-	elseif prof.GrimoireId == "Darkness" then
-		toolName = "Katana Envolta em Trevas"
-		bladeColor = Color3.fromRGB(140, 55, 225)
-		bladeLength = 4.6
-		bladeWidth = 0.34
-		bladeMat = Enum.Material.Neon
-	elseif grim then
-		bladeColor = grim.PrimaryColor
-		bladeMat = Enum.Material.Neon
+function PlayerManager.SyncQuickAttributes(player: Player, maxEnergy: number, airJumps: number)
+	local live = liveSessions[player]
+	local prof = profiles[player]
+	if live and prof then
+		player:SetAttribute("CurrentEnergy", math.floor(live.CurrentEnergy))
+		player:SetAttribute("MaxEnergy", maxEnergy)
+		player:SetAttribute("ActiveSlot", live.ActiveSlot)
+		player:SetAttribute("TransformActive", live.TransformActive)
+		player:SetAttribute("ManaSkinActive", live.ManaSkinActive)
+		player:SetAttribute("KiActive", live.KiActive)
+		player:SetAttribute("KiDodgesLeft", live.KiDodgesLeft)
+		player:SetAttribute("FlightActive", live.FlightActive)
+		player:SetAttribute("AirJumps", airJumps)
 	end
-
-	local tool = Instance.new("Tool")
-	tool.Name = toolName
-	tool.CanBeDropped = false
-	tool.RequiresHandle = true
-	tool.GripPos = Vector3.new(0, -1.15, 0)
-
-	local handle = Instance.new("Part")
-	handle.Name = "Handle"
-	handle.Size = Vector3.new(0.42, 1.6, 0.42)
-	handle.Color = Color3.fromRGB(48, 34, 28)
-	handle.Material = Enum.Material.Wood
-	handle.CanCollide = false
-	handle.Massless = true
-	handle.Parent = tool
-
-	local guard = Instance.new("Part")
-	guard.Name = "Guard"
-	guard.Size = Vector3.new(1.5, 0.32, 0.55)
-	guard.Color = if prof.GrimoireId == "AntiMagic5Leaf" then Color3.fromRGB(35, 30, 38) else Color3.fromRGB(225, 185, 70)
-	guard.Material = Enum.Material.Metal
-	guard.CanCollide = false
-	guard.Massless = true
-	guard.Parent = tool
-
-	local gw = Instance.new("Weld")
-	gw.Part0 = handle
-	gw.Part1 = guard
-	gw.C0 = CFrame.new(0, 0.82, 0)
-	gw.Parent = guard
-
-	local blade = Instance.new("Part")
-	blade.Name = "Blade"
-	blade.Size = Vector3.new(bladeWidth, bladeLength, 0.18)
-	blade.Color = bladeColor
-	blade.Material = bladeMat
-	blade.CanCollide = false
-	blade.Massless = true
-	blade.Parent = tool
-
-	local bw = Instance.new("Weld")
-	bw.Part0 = handle
-	bw.Part1 = blade
-	bw.C0 = CFrame.new(0, 0.95 + bladeLength * 0.5, 0)
-	bw.Parent = blade
-
-	-- Fio carmesim de Anti-Magia na Demon-Slayer!
-	if prof.GrimoireId == "AntiMagic5Leaf" then
-		local auraEdge = Instance.new("Part")
-		auraEdge.Name = "AntiMagicEdge"
-		auraEdge.Size = Vector3.new(bladeWidth + 0.12, bladeLength + 0.1, 0.08)
-		auraEdge.Color = Color3.fromRGB(225, 25, 50)
-		auraEdge.Material = Enum.Material.Neon
-		auraEdge.Transparency = 0.3
-		auraEdge.CanCollide = false
-		auraEdge.Massless = true
-		auraEdge.Parent = tool
-
-		local ew = Instance.new("Weld")
-		ew.Part0 = blade
-		ew.Part1 = auraEdge
-		ew.Parent = auraEdge
-	end
-
-	return tool
 end
 
-function PlayerManager.RefreshCharacterVisuals(player: Player)
+function PlayerManager.SyncClient(player: Player)
 	local prof = profiles[player]
 	local live = liveSessions[player]
+	if not prof or not live then
+		return
+	end
+
+	local comp = PlayerManager.ComputeStats(player)
+
+	local ls = player:FindFirstChild("leaderstats")
+	if ls then
+		local lvl = ls:FindFirstChild("Nível") :: IntValue?
+		local yul = ls:FindFirstChild("Yul") :: IntValue?
+		local grimVal = ls:FindFirstChild("Grimório") :: StringValue?
+		if lvl then lvl.Value = prof.Level end
+		if yul then yul.Value = prof.Yul end
+		if grimVal then
+			local g = if prof.GrimoireId then Config.Grimoires[prof.GrimoireId] else nil
+			grimVal.Value = if g then g.Name:gsub("Grimório de ", ""):gsub("Grimório do ", "") else "Nenhum"
+		end
+	end
+
 	local char = player.Character
-	if not prof or not char then
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health > 0 then
+		local ratio = hum.Health / math.max(1, hum.MaxHealth)
+		hum.MaxHealth = comp.MaxHP
+		hum.Health = math.clamp(math.floor(comp.MaxHP * ratio), 1, comp.MaxHP)
+		hum.WalkSpeed = comp.WalkSpeed
+	end
+
+	PlayerManager.SyncQuickAttributes(player, comp.MaxEnergy, comp.AirJumps)
+
+	local cat, activeId, mastLvl = PlayerManager.GetActiveItemInfo(prof, live.ActiveSlot)
+	local mastTrack = if cat ~= "Broom" then PlayerManager.GetMastery(prof, cat, activeId) else { Level = 1, XP = 0 }
+
+	if stateRemote then
+		stateRemote:FireClient(player, {
+			Level = prof.Level,
+			XP = prof.XP,
+			MaxXP = Config.GetMaxXP(prof.Level),
+			Yul = prof.Yul,
+			Spins = prof.Spins,
+			StatPoints = prof.StatPoints,
+			Stats = prof.Stats,
+			HomeRegion = prof.HomeRegion,
+			StoryChapter = prof.StoryChapter,
+			HasPickedStarter = prof.HasPickedStarter,
+
+			ActiveSlot = live.ActiveSlot,
+			ActiveCategory = cat,
+			ActiveItemId = activeId,
+			ActiveMasteryLevel = mastLvl,
+			ActiveMasteryXP = mastTrack.XP,
+			ActiveMasteryMaxXP = Config.GetMaxMasteryXP(mastLvl),
+
+			EquippedStyle = prof.EquippedStyle,
+			OwnedStyles = prof.OwnedStyles,
+			GrimoireId = prof.GrimoireId,
+			UnlockedGrimoires = prof.UnlockedGrimoires,
+			EquippedSword = prof.EquippedSword,
+			OwnedSwords = prof.OwnedSwords,
+			EquippedAccessory = prof.EquippedAccessory,
+			OwnedAccessories = prof.OwnedAccessories,
+
+			Mastery = prof.Mastery,
+			HasManaSkin = prof.HasManaSkin,
+			HasKiSensing = prof.HasKiSensing,
+			HasManaStep = prof.HasManaStep,
+
+			ActiveQuestId = prof.ActiveQuestId,
+			QuestProgress = prof.QuestProgress,
+			Computed = comp,
+		})
+	end
+end
+
+-- =========================================================
+-- RECOMPENSAS DE COMBATE, MAESTRIA E QUESTS REPETÍVEIS
+-- =========================================================
+function PlayerManager.GrantCombatRewards(
+	player: Player,
+	yul: number,
+	xp: number,
+	masteryXP: number,
+	enemyId: string?,
+	usedSlot: number?
+)
+	local prof = profiles[player]
+	local live = liveSessions[player]
+	if not prof or not live then
 		return
 	end
 
-	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart?
-	if not root then
+	prof.Yul += yul
+	prof.XP += xp
+
+	-- Evolui Nível do Personagem (1 -> 700)
+	local leveledUp = false
+	while prof.Level < Config.MaxLevel and prof.XP >= Config.GetMaxXP(prof.Level) do
+		prof.XP -= Config.GetMaxXP(prof.Level)
+		prof.Level += 1
+		prof.StatPoints += Config.PointsPerLevel
+		leveledUp = true
+	end
+
+	if leveledUp then
+		local comp = PlayerManager.ComputeStats(player)
+		local char = player.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
+		if hum then
+			hum.MaxHealth = comp.MaxHP
+			hum.Health = comp.MaxHP
+		end
+		live.CurrentEnergy = comp.MaxEnergy
+		if root and vfxRemote then
+			vfxRemote:FireAllClients("LevelUp", root.Position)
+		end
+		PlayerManager.Notify(
+			player,
+			string.format("⬆ NÍVEL %d! (+%d Pontos de Atributo!)", prof.Level, Config.PointsPerLevel),
+			Color3.fromRGB(255, 220, 65)
+		)
+	end
+
+	-- Evolui MAESTRIA da Arma / Grimório / Estilo usado! (1 -> 300)
+	if masteryXP > 0 then
+		local slot = usedSlot or live.ActiveSlot
+		local cat, itemId, _ = PlayerManager.GetActiveItemInfo(prof, slot)
+		if cat ~= "Broom" then
+			local track = PlayerManager.GetMastery(prof, cat, itemId)
+			local oldMast = track.Level
+			track.XP += masteryXP
+			while track.Level < Config.MaxMastery and track.XP >= Config.GetMaxMasteryXP(track.Level) do
+				track.XP -= Config.GetMaxMasteryXP(track.Level)
+				track.Level += 1
+			end
+			if track.Level > oldMast then
+				PlayerManager.Notify(
+					player,
+					string.format("✦ MAESTRIA Nv. %d alcançada! Verifique novas habilidades!", track.Level),
+					Color3.fromRGB(110, 240, 255)
+				)
+			end
+		end
+	end
+
+	-- Progresso do Modo História (8 Capítulos Canônicos!)
+	if enemyId then
+		local ch = Config.StoryChapters[prof.StoryChapter]
+		if ch and ch.Type == "Kill" and ch.Target == enemyId then
+			PlayerManager.AdvanceStoryChapter(player)
+			return
+		end
+	end
+
+	-- Progresso de Contrato Opcional dos Cavaleiros Mágicos
+	if enemyId and prof.ActiveQuestId then
+		local q = Config.QuestsById[prof.ActiveQuestId]
+		if q and q.TargetEnemy == enemyId then
+			prof.QuestProgress += 1
+			if prof.QuestProgress >= q.Required then
+				prof.ActiveQuestId = nil
+				prof.QuestProgress = 0
+				-- Bônus generoso da Quest!
+				PlayerManager.Notify(
+					player,
+					string.format("★ MISSÃO '%s' CONCLUÍDA! +%d Yul | +%d XP!", q.Title, q.RewardYul, q.RewardXP),
+					Color3.fromRGB(110, 255, 145)
+				)
+				PlayerManager.GrantCombatRewards(player, q.RewardYul, q.RewardXP, 0, nil, nil)
+				return
+			end
+		end
+	end
+
+	PlayerManager.SyncClient(player)
+end
+
+-- =========================================================
+-- CICLO DE VIDA & REGENERAÇÃO
+-- =========================================================
+function PlayerManager.Init(remotes: Folder)
+	stateRemote = remotes:WaitForChild("StateSync") :: RemoteEvent
+	notifyRemote = remotes:WaitForChild("Notification") :: RemoteEvent
+	vfxRemote = remotes:WaitForChild("SpellVFX") :: RemoteEvent
+
+	task.spawn(function()
+		while true do
+			task.wait(0.5)
+			local now = os.clock()
+			for _, player in ipairs(Players:GetPlayers()) do
+				local prof = profiles[player]
+				local live = liveSessions[player]
+				if prof and live then
+					if live.TransformActive and now >= live.TransformEndsAt then
+						live.TransformActive = false
+						PlayerManager.RefreshCharacterVisuals(player)
+						PlayerManager.RefreshMovementSpeed(player)
+						PlayerManager.Notify(player, "Sua transformação encerrou.", Color3.fromRGB(200, 205, 220))
+					end
+
+					-- Recarrega esquivas do Sentido de Ki [H]
+					if prof.HasKiSensing and live.KiDodgesLeft < Config.UniversalAbilities.KiSensing.MaxDodges then
+						if (now - live.LastKiRechargeAt) >= Config.UniversalAbilities.KiSensing.DodgeRechargeSec then
+							live.KiDodgesLeft += 1
+							live.LastKiRechargeAt = now
+						end
+					end
+
+					local comp = PlayerManager.ComputeStats(player)
+					if live.CurrentEnergy < comp.MaxEnergy then
+						live.CurrentEnergy = math.min(comp.MaxEnergy, live.CurrentEnergy + comp.EnergyRegen * 0.5)
+					end
+
+					local char = player.Character
+					local hum = char and char:FindFirstChildOfClass("Humanoid")
+					if hum and hum.Health > 0 and hum.Health < hum.MaxHealth then
+						hum.Health = math.min(hum.MaxHealth, hum.Health + math.max(2, math.floor(comp.MaxHP * 0.014)))
+					end
+
+					PlayerManager.SyncQuickAttributes(player, comp.MaxEnergy, comp.AirJumps)
+				end
+			end
+		end
+	end)
+end
+
+local function spawnOnHomeRegion(player: Player, char: Model)
+	local prof = profiles[player]
+	if not prof then
 		return
 	end
-
-	-- Remove visuais anteriores
-	for _, oldName in ipairs({ "FloatingGrimoire", "TransformVisuals" }) do
-		local old = char:FindFirstChild(oldName)
-		if old then
-			old:Destroy()
-		end
-	end
-
-	-- 1. Grimório 3D aberto flutuando ao lado do personagem!
-	if prof.GrimoireId then
-		local grim = Config.Grimoires[prof.GrimoireId]
-		if grim then
-			local bookModel = Instance.new("Model")
-			bookModel.Name = "FloatingGrimoire"
-			bookModel.Parent = char
-
-			local cover = Instance.new("Part")
-			cover.Name = "Cover"
-			cover.Size = Vector3.new(1.5, 0.18, 1.9)
-			cover.Color = if prof.GrimoireId == "AntiMagic5Leaf" then Color3.fromRGB(22, 16, 22) else grim.PrimaryColor
-			cover.Material = Enum.Material.SmoothPlastic
-			cover.CanCollide = false
-			cover.Massless = true
-			cover.Parent = bookModel
-
-			local pages = Instance.new("Part")
-			pages.Name = "Pages"
-			pages.Size = Vector3.new(1.36, 0.14, 1.72)
-			pages.Color = if prof.GrimoireId == "AntiMagic5Leaf" then Color3.fromRGB(175, 160, 145) else Color3.fromRGB(250, 245, 228)
-			pages.Material = Enum.Material.SmoothPlastic
-			pages.CanCollide = false
-			pages.Massless = true
-			pages.Parent = bookModel
-
-			local pw = Instance.new("Weld")
-			pw.Part0 = cover
-			pw.Part1 = pages
-			pw.C0 = CFrame.new(0, 0.12, 0)
-			pw.Parent = pages
-
-			local emblem = Instance.new("Part")
-			emblem.Name = "CloverEmblem"
-			emblem.Shape = Enum.PartType.Cylinder
-			emblem.Size = Vector3.new(0.08, 0.75, 0.75)
-			emblem.Color = grim.PrimaryColor
-			emblem.Material = Enum.Material.Neon
-			emblem.CanCollide = false
-			emblem.Massless = true
-			emblem.Parent = bookModel
-
-			local ew = Instance.new("Weld")
-			ew.Part0 = cover
-			ew.Part1 = emblem
-			ew.C0 = CFrame.new(0, -0.1, 0) * CFrame.Angles(0, 0, math.rad(90))
-			ew.Parent = emblem
-
-			local glow = Instance.new("PointLight")
-			glow.Color = grim.PrimaryColor
-			glow.Range = 11
-			glow.Brightness = 1.4
-			glow.Parent = cover
-
-			local rootWeld = Instance.new("Weld")
-			rootWeld.Part0 = root
-			rootWeld.Part1 = cover
-			rootWeld.C0 = CFrame.new(2.35, 1.35, -0.85) * CFrame.Angles(math.rad(-22), math.rad(-25), math.rad(10))
-			rootWeld.Parent = cover
-		end
-	end
-
-	-- Limpeza extra de aura/partículas antigas
-	local oldHl = char:FindFirstChild("TransformHighlight")
-	if oldHl then
-		oldHl:Destroy()
-	end
-	local oldAura = root:FindFirstChild("TransformAuraParticles")
-	if oldAura then
-		oldAura:Destroy()
-	end
-	for _, extra in ipairs({ "TransformEmbers", "TransformLight" }) do
-		local ex = root:FindFirstChild(extra)
-		if ex then
-			ex:Destroy()
-		end
-	end
-
-	-- 2. Transformação completa [V]: Highlight, Partículas, Olhos, Círculo Mágico e Asas articuladas
-	if live and live.TransformActive and prof.GrimoireId then
-		local grim = Config.Grimoires[prof.GrimoireId]
-		if grim then
-			local isAnti = prof.GrimoireId == "AntiMagic5Leaf"
-
-			local tfModel = Instance.new("Model")
-			tfModel.Name = "TransformVisuals"
-			tfModel.Parent = char
-
-			local hl = Instance.new("Highlight")
-			hl.Name = "TransformHighlight"
-			hl.FillColor = grim.PrimaryColor
-			hl.FillTransparency = if isAnti then 0.52 else 0.72
-			hl.OutlineColor = grim.PrimaryColor
-			hl.OutlineTransparency = 0.05
-			hl.Parent = char
-
-			local aura = Instance.new("ParticleEmitter")
-			aura.Name = "TransformAuraParticles"
-			aura.Color = ColorSequence.new(grim.PrimaryColor, grim.SecondaryColor)
-			aura.Size = NumberSequence.new({
-				NumberSequenceKeypoint.new(0, 0.9),
-				NumberSequenceKeypoint.new(0.5, 0.45),
-				NumberSequenceKeypoint.new(1, 0),
-			})
-			aura.Transparency = NumberSequence.new(0.15, 1)
-			aura.Lifetime = NumberRange.new(0.45, 0.95)
-			aura.Speed = NumberRange.new(4, 10)
-			aura.SpreadAngle = Vector2.new(35, 35)
-			aura.Acceleration = Vector3.new(0, 14, 0)
-			aura.LightEmission = if isAnti then 0.35 else 0.9
-			aura.Rate = 55
-			aura.Parent = root
-
-			-- Partículas temáticas por Grimório (brasas, faíscas, fumaça, motes de luz...)
-			local style: { [string]: any } = {
-				Wind = { speed = NumberRange.new(8, 16), accel = Vector3.new(0, 6, 0), spread = 180, size = 0.45, rate = 40, life = NumberRange.new(0.8, 1.4), emit = 0.5 },
-				Fire = { speed = NumberRange.new(3, 8), accel = Vector3.new(0, 26, 0), spread = 25, size = 1.1, rate = 70, life = NumberRange.new(0.5, 1.0), emit = 0.8 },
-				Lightning = { speed = NumberRange.new(14, 26), accel = Vector3.zero, spread = 180, size = 0.35, rate = 45, life = NumberRange.new(0.12, 0.3), emit = 1 },
-				Darkness = { speed = NumberRange.new(2, 5), accel = Vector3.new(0, 6, 0), spread = 60, size = 1.6, rate = 25, life = NumberRange.new(1, 1.8), emit = 0 },
-				Light4Leaf = { speed = NumberRange.new(2, 6), accel = Vector3.new(0, 10, 0), spread = 180, size = 0.6, rate = 35, life = NumberRange.new(1, 1.6), emit = 1 },
-				AntiMagic5Leaf = { speed = NumberRange.new(3, 8), accel = Vector3.new(0, 12, 0), spread = 40, size = 1.4, rate = 60, life = NumberRange.new(0.7, 1.3), emit = 0 },
-			}
-			local st = style[prof.GrimoireId] or style.Wind
-			local embers = Instance.new("ParticleEmitter")
-			embers.Name = "TransformEmbers"
-			embers.Color = ColorSequence.new(grim.SecondaryColor, if isAnti then Color3.fromRGB(12, 8, 14) else grim.PrimaryColor)
-			embers.Size = NumberSequence.new({
-				NumberSequenceKeypoint.new(0, st.size),
-				NumberSequenceKeypoint.new(1, 0),
-			})
-			embers.Transparency = NumberSequence.new(0.2, 1)
-			embers.Lifetime = st.life
-			embers.Speed = st.speed
-			embers.Acceleration = st.accel
-			embers.SpreadAngle = Vector2.new(st.spread, st.spread)
-			embers.LightEmission = st.emit
-			embers.Rate = st.rate
-			embers.Parent = root
-
-			local tfLight = Instance.new("PointLight")
-			tfLight.Name = "TransformLight"
-			tfLight.Color = grim.PrimaryColor
-			tfLight.Range = 18
-			tfLight.Brightness = if isAnti then 1.6 else 2.4
-			tfLight.Parent = root
-
-			-- Círculo mágico brilhando sob os pés
-			local footRing = Instance.new("Part")
-			footRing.Name = "TransformFootRing"
-			footRing.Shape = Enum.PartType.Cylinder
-			footRing.Size = Vector3.new(0.14, 8.5, 8.5)
-			footRing.Color = grim.PrimaryColor
-			footRing.Material = Enum.Material.Neon
-			footRing.Transparency = 0.35
-			footRing.CanCollide = false
-			footRing.Massless = true
-			footRing.Parent = tfModel
-
-			local fw = Instance.new("Weld")
-			fw.Part0 = root
-			fw.Part1 = footRing
-			fw.C0 = CFrame.new(0, -2.75, 0) * CFrame.Angles(0, 0, math.rad(90))
-			fw.Parent = footRing
-
-			-- Asas articuladas de 3 lâminas (Black Form = asa única negra+carmesim; demais = par elemental)
-			local function makeArticulatedWing(side: number, antiMagic: boolean)
-				local wingCol = if antiMagic then Color3.fromRGB(16, 12, 20) else grim.PrimaryColor
-				local edgeCol = grim.PrimaryColor
-				for i = 1, 3 do
-					local feather = Instance.new("Part")
-					feather.Name = "WingBlade" .. tostring(i)
-					feather.Size = Vector3.new(0.22, 4.8 - (i - 1) * 0.7, 1.15)
-					feather.Color = if i == 1 then wingCol else edgeCol
-					feather.Material = if antiMagic and i == 1 then Enum.Material.Slate else Enum.Material.Neon
-					feather.Transparency = if antiMagic then 0.08 else 0.2
-					feather.CanCollide = false
-					feather.Massless = true
-					feather.Parent = tfModel
-
-					local w = Instance.new("Weld")
-					w.Part0 = root
-					w.Part1 = feather
-					w.C0 = CFrame.new(side * (1.2 + i * 0.55), 1.4 - (i - 1) * 0.45, 0.95 + i * 0.1)
-						* CFrame.Angles(math.rad(12 + i * 6), math.rad(side * (-28 - i * 8)), math.rad(side * (-18 - i * 14)))
-					w.Parent = feather
-				end
+	for _, reg in ipairs(Config.Regions) do
+		if reg.Id == prof.HomeRegion then
+			local root = char:WaitForChild("HumanoidRootPart", 5) :: BasePart?
+			if root then
+				task.defer(function()
+					root.CFrame = CFrame.new(reg.SpawnPos + Vector3.new(0, 3, 0))
+				end)
 			end
-
-			makeArticulatedWing(1, isAnti)
-			if not isAnti then
-				makeArticulatedWing(-1, false)
-			end
-
-			-- Olhos brilhantes + Chifre Demoníaco (Anti-Magia) ou Coroa Espiritual (outros)
-			local head = char:FindFirstChild("Head") :: BasePart?
-			if head then
-				for _, side in ipairs({ -0.25, 0.25 }) do
-					local eye = Instance.new("Part")
-					eye.Name = "GlowEye"
-					eye.Size = Vector3.new(0.18, 0.14, 0.12)
-					eye.Color = grim.PrimaryColor
-					eye.Material = Enum.Material.Neon
-					eye.CanCollide = false
-					eye.Massless = true
-					eye.Parent = tfModel
-
-					local ew = Instance.new("Weld")
-					ew.Part0 = head
-					ew.Part1 = eye
-					ew.C0 = CFrame.new(side, 0.12, -0.58)
-					ew.Parent = eye
-				end
-
-				if isAnti then
-					local horn = Instance.new("Part")
-					horn.Name = "DemonHorn"
-					horn.Size = Vector3.new(0.28, 1.55, 0.28)
-					horn.Color = Color3.fromRGB(225, 25, 48)
-					horn.Material = Enum.Material.Neon
-					horn.CanCollide = false
-					horn.Massless = true
-					horn.Parent = tfModel
-
-					local hw = Instance.new("Weld")
-					hw.Part0 = head
-					hw.Part1 = horn
-					hw.C0 = CFrame.new(0.45, 0.92, -0.15) * CFrame.Angles(math.rad(18), 0, math.rad(-20))
-					hw.Parent = horn
-				else
-					local halo = Instance.new("Part")
-					halo.Name = "SpiritCrown"
-					halo.Shape = Enum.PartType.Cylinder
-					halo.Size = Vector3.new(0.14, 2.2, 2.2)
-					halo.Color = grim.PrimaryColor
-					halo.Material = Enum.Material.Neon
-					halo.Transparency = 0.25
-					halo.CanCollide = false
-					halo.Massless = true
-					halo.Parent = tfModel
-
-					local hw = Instance.new("Weld")
-					hw.Part0 = head
-					hw.Part1 = halo
-					hw.C0 = CFrame.new(0, 1.15, 0) * CFrame.Angles(0, 0, math.rad(90))
-					hw.Parent = halo
-				end
-			end
+			break
 		end
 	end
+end
 
-	-- 3. Atualiza Espada / Arma equipada
-	local backpack = player:FindFirstChildOfClass("Backpack")
-	if backpack then
-		for _, item in ipairs(backpack:GetChildren()) do
-			if item:IsA("Tool") then
-				item:Destroy()
-			end
-		end
+function PlayerManager.AdvanceStoryChapter(player: Player)
+	local prof = profiles[player]
+	if not prof then
+		return
 	end
-	for _, item in ipairs(char:GetChildren()) do
-		if item:IsA("Tool") then
-			item:Destroy()
-		end
+	local ch = Config.StoryChapters[prof.StoryChapter]
+	if not ch then
+		return
 	end
-
-	local weapon = PlayerManager.BuildWeaponTool(prof)
-	weapon.Parent = char
+	prof.StoryChapter += 1
+	if ch.RewardSpins and ch.RewardSpins > 0 then
+		prof.Spins += ch.RewardSpins
+	end
+	PlayerManager.Notify(
+		player,
+		string.format("★ %s CONCLUÍDO! +%d Yul | +%d XP%s", ch.Title, ch.RewardYul, ch.RewardXP, if ch.RewardSpins > 0 then (" | +" .. tostring(ch.RewardSpins) .. " Giro!") else ""),
+		Color3.fromRGB(255, 220, 70)
+	)
+	PlayerManager.GrantCombatRewards(player, ch.RewardYul, ch.RewardXP, 0, nil, nil)
 end
 
 function PlayerManager.ApplyCharacterStats(player: Player, char: Model)
@@ -648,269 +859,73 @@ function PlayerManager.ApplyCharacterStats(player: Player, char: Model)
 	end
 	local live = liveSessions[player]
 	if live then
-		live.CurrentMana = comp.MaxMana
+		live.CurrentEnergy = comp.MaxEnergy
 		live.TransformActive = false
-		live.IsBlocking = false
+		live.FlightActive = false
+		live.KiDodgesLeft = Config.UniversalAbilities.KiSensing.MaxDodges
 	end
+	spawnOnHomeRegion(player, char)
 	task.defer(function()
 		PlayerManager.RefreshCharacterVisuals(player)
 		PlayerManager.SyncClient(player)
 	end)
 end
 
--- =========================================================
--- SINCRONIZAÇÃO COMPLETA COM O CLIENTE
--- =========================================================
-function PlayerManager.SyncClient(player: Player)
-	local prof = profiles[player]
-	local live = liveSessions[player]
-	if not prof or not live then
-		return
-	end
-
-	local comp = PlayerManager.ComputeStats(player)
-
-	-- Atualiza leaderstats
-	local ls = player:FindFirstChild("leaderstats")
-	if ls then
-		local lvl = ls:FindFirstChild("Nível") :: IntValue?
-		local rankVal = ls:FindFirstChild("Patente") :: StringValue?
-		local yul = ls:FindFirstChild("Yul") :: IntValue?
-		if lvl then lvl.Value = prof.Level end
-		if rankVal then
-			local r = Config.Ranks[prof.RankIndex] or Config.Ranks[1]
-			rankVal.Value = r.Name
-		end
-		if yul then yul.Value = prof.Yul end
-	end
-
-	-- Atualiza MaxHealth do Humanoid se aumentou VIT/Nível/Patente
-	local char = player.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if hum and hum.Health > 0 then
-		local ratio = hum.Health / math.max(1, hum.MaxHealth)
-		hum.MaxHealth = comp.MaxHP
-		hum.Health = math.clamp(math.floor(comp.MaxHP * ratio), 1, comp.MaxHP)
-		hum.WalkSpeed = comp.WalkSpeed
-	end
-
-	PlayerManager.SyncManaQuick(player, comp.MaxMana)
-
-	if stateRemote then
-		stateRemote:FireClient(player, {
-			Level = prof.Level,
-			XP = prof.XP,
-			MaxXP = Config.GetMaxXP(prof.Level),
-			Yul = prof.Yul,
-			Spins = prof.Spins,
-			MeritStars = prof.MeritStars,
-			RankIndex = prof.RankIndex,
-			StatPoints = prof.StatPoints,
-			Stats = prof.Stats,
-			GrimoireId = prof.GrimoireId,
-			UnlockedGrimoires = prof.UnlockedGrimoires,
-			EquippedArtifact = prof.EquippedArtifact,
-			OwnedArtifacts = prof.OwnedArtifacts,
-			ChapterIndex = prof.ChapterIndex,
-			StepIndex = prof.StepIndex,
-			StepProgress = prof.StepProgress,
-			StoryCompleted = prof.StoryCompleted,
-			Computed = comp,
-		})
-	end
-end
-
--- =========================================================
--- RECOMPENSAS, LEVEL UP E PROGRESSÃO DO MODO HISTÓRIA
--- =========================================================
-function PlayerManager.GrantRewards(player: Player, yul: number, xp: number, stars: number, spins: number?)
-	local prof = profiles[player]
-	if not prof then
-		return
-	end
-
-	prof.Yul += yul
-	prof.XP += xp
-	prof.MeritStars += stars
-	if spins and spins > 0 then
-		prof.Spins += spins
-	end
-
-	local leveled = false
-	while prof.Level < Config.MaxLevel and prof.XP >= Config.GetMaxXP(prof.Level) do
-		prof.XP -= Config.GetMaxXP(prof.Level)
-		prof.Level += 1
-		prof.StatPoints += Config.PointsPerLevel
-		leveled = true
-	end
-
-	if leveled then
-		local comp = PlayerManager.ComputeStats(player)
-		local char = player.Character
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		local root = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
-		if hum then
-			hum.MaxHealth = comp.MaxHP
-			hum.Health = comp.MaxHP
-		end
-		local live = liveSessions[player]
-		if live then
-			live.CurrentMana = comp.MaxMana
-		end
-		if root and vfxRemote then
-			vfxRemote:FireAllClients("LevelUp", root.Position)
-		end
-		PlayerManager.Notify(
-			player,
-			string.format("NÍVEL %d ALCANÇADO! +%d Pontos de Atributo disponíveis!", prof.Level, Config.PointsPerLevel),
-			Color3.fromRGB(255, 220, 70)
-		)
-	end
-
-	PlayerManager.SyncClient(player)
-end
-
-function PlayerManager.AdvanceStory(player: Player, eventType: string, targetId: string, amount: number?)
-	local prof = profiles[player]
-	if not prof or prof.StoryCompleted then
-		return false
-	end
-
-	local chapter = Config.StoryChapters[prof.ChapterIndex]
-	if not chapter then
-		prof.StoryCompleted = true
-		PlayerManager.SyncClient(player)
-		return false
-	end
-
-	local step = chapter.Steps[prof.StepIndex]
-	if not step then
-		return false
-	end
-
-	local matched = false
-	if step.Type == eventType then
-		if step.Type == "AwakenGrimoire" then
-			matched = true
-		elseif step.Type == "ReachRank" then
-			if prof.RankIndex >= step.Required then
-				prof.StepProgress = step.Required
-				matched = true
-			end
-		elseif step.TargetId == targetId then
-			matched = true
-		end
-	end
-
-	if not matched then
-		return false
-	end
-
-	if step.Type ~= "ReachRank" then
-		prof.StepProgress = math.min(step.Required, prof.StepProgress + (amount or 1))
-	end
-
-	-- Se for TalkNPC com diálogo, exibe a fala do personagem!
-	if step.Type == "TalkNPC" and step.DialogueSpeaker and step.DialogueText then
-		PlayerManager.ShowDialogue(player, step.DialogueSpeaker, step.DialogueText)
-	end
-
-	if prof.StepProgress >= step.Required then
-		-- Próxima etapa ou fim do capítulo!
-		if prof.StepIndex < #chapter.Steps then
-			prof.StepIndex += 1
-			prof.StepProgress = 0
-			-- Auto-verifica se a nova etapa já está cumprida (ex: já despertou grimório ou já tem patente)
-			local nextStep = chapter.Steps[prof.StepIndex]
-			if nextStep then
-				if nextStep.Type == "AwakenGrimoire" and prof.GrimoireId ~= nil then
-					task.defer(function()
-						PlayerManager.AdvanceStory(player, "AwakenGrimoire", "Any", 1)
-					end)
-				elseif nextStep.Type == "ReachRank" and prof.RankIndex >= nextStep.Required then
-					task.defer(function()
-						PlayerManager.AdvanceStory(player, "ReachRank", tostring(prof.RankIndex), 1)
-					end)
-				end
-			end
-		else
-			-- Capítulo concluído!
-			local finishedTitle = chapter.Title
-			PlayerManager.GrantRewards(player, chapter.RewardYul, chapter.RewardXP, chapter.RewardStars, chapter.RewardSpins)
-			PlayerManager.Notify(
-				player,
-				string.format("%s CONCLUÍDO! +%d Yul | +%d Giros | +%d Estrelas!", finishedTitle, chapter.RewardYul, chapter.RewardSpins, chapter.RewardStars),
-				Color3.fromRGB(255, 215, 75)
-			)
-
-			if prof.ChapterIndex < #Config.StoryChapters then
-				prof.ChapterIndex += 1
-				prof.StepIndex = 1
-				prof.StepProgress = 0
-			else
-				prof.StoryCompleted = true
-				PlayerManager.ShowDialogue(
-					player,
-					"Reino de Clover",
-					"Parabéns! Você derrotou Zagred, salvou o Reino de Clover e gravou seu nome na história! Continue evoluindo até o Nv. 150, desbloqueie todos os Grimórios e alcance o posto de Rei Mago!"
-				)
-			end
-		end
-	end
-
-	PlayerManager.SyncClient(player)
-	return true
-end
-
--- =========================================================
--- LOAD & SAVE (DataStore)
--- =========================================================
 function PlayerManager.LoadPlayer(player: Player)
 	local prof = defaultProfile()
-
 	if store then
 		local ok, saved = pcall(function()
-			return store:GetAsync("DL_User_" .. tostring(player.UserId))
+			return store:GetAsync("DL_SeaUser_" .. tostring(player.UserId))
 		end)
 		if ok and type(saved) == "table" then
 			prof.Level = saved.Level or prof.Level
 			prof.XP = saved.XP or prof.XP
 			prof.Yul = saved.Yul or prof.Yul
 			prof.Spins = saved.Spins or prof.Spins
-			prof.MeritStars = saved.MeritStars or prof.MeritStars
-			prof.RankIndex = saved.RankIndex or prof.RankIndex
 			prof.StatPoints = saved.StatPoints or prof.StatPoints
 			if type(saved.Stats) == "table" then
-				for k, v in pairs(saved.Stats) do
-					if (prof.Stats :: any)[k] ~= nil and type(v) == "number" then
-						(prof.Stats :: any)[k] = v
-					end
-				end
+				prof.Stats.Melee = saved.Stats.Melee or 1
+				prof.Stats.Defense = saved.Stats.Defense or 1
+				prof.Stats.Sword = saved.Stats.Sword or 1
+				prof.Stats.Grimoire = saved.Stats.Grimoire or 1
 			end
-			prof.GrimoireId = saved.GrimoireId
-			if type(saved.UnlockedGrimoires) == "table" then
-				prof.UnlockedGrimoires = saved.UnlockedGrimoires
+			prof.HomeRegion = saved.HomeRegion or prof.HomeRegion
+			prof.StoryChapter = saved.StoryChapter or prof.StoryChapter
+			prof.HasPickedStarter = saved.HasPickedStarter == true
+			prof.EquippedStyle = saved.EquippedStyle or prof.EquippedStyle
+			if type(saved.OwnedStyles) == "table" then prof.OwnedStyles = saved.OwnedStyles end
+			if saved.GrimoireId and Config.Grimoires[saved.GrimoireId] then
+				prof.GrimoireId = saved.GrimoireId
 			end
-			prof.EquippedArtifact = saved.EquippedArtifact or prof.EquippedArtifact
-			if type(saved.OwnedArtifacts) == "table" then
-				prof.OwnedArtifacts = saved.OwnedArtifacts
-			end
-			prof.ChapterIndex = saved.ChapterIndex or prof.ChapterIndex
-			prof.StepIndex = saved.StepIndex or prof.StepIndex
-			prof.StepProgress = saved.StepProgress or prof.StepProgress
-			prof.StoryCompleted = saved.StoryCompleted == true
+			if type(saved.UnlockedGrimoires) == "table" then prof.UnlockedGrimoires = saved.UnlockedGrimoires end
+			prof.EquippedSword = saved.EquippedSword or prof.EquippedSword
+			if type(saved.OwnedSwords) == "table" then prof.OwnedSwords = saved.OwnedSwords end
+			prof.EquippedAccessory = saved.EquippedAccessory
+			if type(saved.OwnedAccessories) == "table" then prof.OwnedAccessories = saved.OwnedAccessories end
+			if type(saved.Mastery) == "table" then prof.Mastery = saved.Mastery end
+			prof.HasManaSkin = saved.HasManaSkin == true
+			prof.HasKiSensing = saved.HasKiSensing == true
+			prof.HasManaStep = saved.HasManaStep == true
+			prof.ActiveQuestId = saved.ActiveQuestId
+			prof.QuestProgress = saved.QuestProgress or 0
 		end
 	end
 
 	profiles[player] = prof
 	liveSessions[player] = {
-		CurrentMana = 100,
+		ActiveSlot = if prof.GrimoireId then 2 else 3,
+		CurrentEnergy = 120,
+		ManaSkinActive = false,
+		KiActive = false,
+		KiDodgesLeft = Config.UniversalAbilities.KiSensing.MaxDodges,
+		LastKiRechargeAt = os.clock(),
 		TransformActive = false,
 		TransformEndsAt = 0,
 		TransformCooldownEndsAt = 0,
+		FlightActive = false,
 		IsSprinting = false,
-		IsBlocking = false,
-		BlockStartedAt = 0,
+		ComboCount = 0,
+		LastM1Time = 0,
 	}
 
 	local ls = Instance.new("Folder")
@@ -922,10 +937,10 @@ function PlayerManager.LoadPlayer(player: Player)
 	lvl.Value = prof.Level
 	lvl.Parent = ls
 
-	local rankVal = Instance.new("StringValue")
-	rankVal.Name = "Patente"
-	rankVal.Value = (Config.Ranks[prof.RankIndex] or Config.Ranks[1]).Name
-	rankVal.Parent = ls
+	local grimVal = Instance.new("StringValue")
+	grimVal.Name = "Grimório"
+	grimVal.Value = "Fogo"
+	grimVal.Parent = ls
 
 	local yul = Instance.new("IntValue")
 	yul.Name = "Yul"
@@ -935,11 +950,9 @@ function PlayerManager.LoadPlayer(player: Player)
 	player.CharacterAdded:Connect(function(char)
 		PlayerManager.ApplyCharacterStats(player, char)
 	end)
-
 	if player.Character then
 		task.spawn(PlayerManager.ApplyCharacterStats, player, player.Character)
 	end
-
 	PlayerManager.SyncClient(player)
 end
 
@@ -950,7 +963,7 @@ function PlayerManager.SavePlayer(player: Player)
 	end
 	if store then
 		pcall(function()
-			store:SetAsync("DL_User_" .. tostring(player.UserId), prof)
+			store:SetAsync("DL_SeaUser_" .. tostring(player.UserId), prof)
 		end)
 	end
 	profiles[player] = nil

@@ -1,5 +1,6 @@
-"""Empacota os scripts Luau de Dark Leaf em um arquivo DarkLeaf.rbxlx pronto para abrir no Roblox Studio."""
+"""Empacota os scripts Luau de Dark Leaf em um arquivo .rbxlx pronto para abrir no Roblox Studio."""
 
+import argparse
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -26,7 +27,7 @@ def script_item(class_name: str, name: str, source: str, referent: str, indent: 
     )
 
 
-def build():
+def generate_xml() -> str:
     config_src = read_src("src/shared/DarkLeafConfig.luau")
     world_src = read_src("src/server/WorldBuilder.luau")
     player_src = read_src("src/server/PlayerManager.luau")
@@ -118,7 +119,7 @@ def build():
                 <YS>1</YS><YO>0</YO>
               </UDim2>
               <float name="BackgroundTransparency">1</float>
-              <string name="Text">DARK LEAF (RPG Black Clover)&#10;&#10;Aperte F5 (ou clique em Play) para gerar o Reino de Clover e jogar!</string>
+              <string name="Text">DARK LEAF — REINO DE CLOVER&#10;&#10;Aperte F5 (ou clique em Play) para gerar o Reino de Clover e jogar!</string>
               <bool name="TextScaled">true</bool>
               <Color3 name="TextColor3">
                 <R>1</R><G>0.84</G><B>0.28</B>
@@ -181,14 +182,38 @@ def build():
   </Item>
 </roblox>
 """
-
-    out_path = ROOT / "DarkLeaf.rbxlx"
-    out_path.write_text(xml_content, encoding="utf-8")
-
-    # Valida XML
     ET.fromstring(xml_content)
-    print(f"DarkLeaf.rbxlx gerado com sucesso: {out_path} ({out_path.stat().st_size} bytes)")
+    return xml_content
+
+
+def build(output_path: Path | None = None, check_only: bool = False) -> Path | None:
+    xml_content = generate_xml()
+    if check_only:
+        print(f"XML .rbxlx validado em memoria com sucesso ({len(xml_content)} chars).")
+        return None
+    out_path = output_path or (ROOT / "DarkLeaf.rbxlx")
+    out_path.write_text(xml_content, encoding="utf-8")
+    print(f"Arquivo .rbxlx gerado com sucesso: {out_path} ({out_path.stat().st_size} bytes)")
+    return out_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Empacotador XML standalone do Dark Leaf RPG.")
+    parser.add_argument(
+        "--output",
+        "-o",
+        type=Path,
+        default=None,
+        help="Caminho de saida opcional para o .rbxlx (padrao: DarkLeaf.rbxlx).",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Apenas valida a montagem XML em memoria sem gravar em disco.",
+    )
+    args = parser.parse_args()
+    build(output_path=args.output, check_only=args.check)
 
 
 if __name__ == "__main__":
-    build()
+    main()

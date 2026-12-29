@@ -1,0 +1,27 @@
+# Sistema / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Variáveis locais e segredos
+.env
+.env.local
+*.log
+
+# Roblox Studio / Rojo temporários
+*.rbxl.lock
+*.rbxlx.lock
+sourcemap.json
+*_test.rbxlx
+*_ci.rbxlx

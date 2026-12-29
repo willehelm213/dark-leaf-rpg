@@ -1,5 +1,7 @@
 --!strict
--- Orquestrador principal do servidor Dark Leaf: Mundo, Jogadores, Inimigos, Magias, Sorteio de Grimório, Atributos, Patentes e Portais
+-- Dark Leaf: Sea of Clover — Orquestrador Principal do Servidor
+-- Conecta Mundo 6-Ilhas, Baús de Tesouro 3D, Quadros de Quests Blox Fruits, Gacha & Estoque Direto de Grimórios,
+-- Treinadores Secretos (Mana Skin [J], Sentido de Ki [H], Passo de Mana, Relíquia Demon-Dweller), Voo [F]/[4] e Combate!
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -10,7 +12,7 @@ local PlayerManager = require(script.Parent:WaitForChild("PlayerManager"))
 local EnemyAI = require(script.Parent:WaitForChild("EnemyAI"))
 local SpellSystem = require(script.Parent:WaitForChild("SpellSystem"))
 
--- 1. Cria pasta de RemoteEvents
+-- 1. RemoteEvents
 local remotes = ReplicatedStorage:FindFirstChild("DarkLeafRemotes") :: Folder?
 if not remotes then
 	remotes = Instance.new("Folder")
@@ -33,99 +35,229 @@ local combatRemote = makeRemote("CombatInput")
 local menuActionRemote = makeRemote("MenuAction")
 local _stateRemote = makeRemote("StateSync")
 local _notifyRemote = makeRemote("Notification")
-local _vfxRemote = makeRemote("SpellVFX")
+local vfxRemote = makeRemote("SpellVFX")
 local openMenuRemote = makeRemote("OpenMenu")
-local _dialogueRemote = makeRemote("Dialogue")
 
--- 2. Inicializa subsistemas
+-- 2. Inicializa Subsistemas & Arquipélago
 PlayerManager.Init(remotes)
 EnemyAI.Init(remotes)
 SpellSystem.Init(remotes)
 
 local worldData = WorldBuilder.Build()
 
--- 3. Conecta NPCs do Mundo
-worldData.Prompts.PadreOrsi.Triggered:Connect(function(player)
-	local char = player.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if hum and hum.Health > 0 then
-		hum.Health = hum.MaxHealth
+-- 3. Conecta Baús de Tesouro 3D (Respawn individual a cada 65s!)
+if worldData.ChestsFolder then
+	for _, chest in ipairs(worldData.ChestsFolder:GetChildren()) do
+		local prompt = chest:FindFirstChild("ChestPrompt", true) :: ProximityPrompt?
+		if prompt then
+			prompt.Triggered:Connect(function(player)
+				if chest:GetAttribute("Available") ~= true then
+					return
+				end
+				chest:SetAttribute("Available", false)
+				prompt.Enabled = false
+
+				local hl = chest:FindFirstChild("ChestHighlight") :: Highlight?
+				if hl then hl.Enabled = false end
+				for _, p in ipairs(chest:GetDescendants()) do
+					if p:IsA("BasePart") then
+						p.Transparency = 0.75
+					end
+				end
+
+				local yul = tonumber(chest:GetAttribute("RewardYul")) or 1000
+				local xp = tonumber(chest:GetAttribute("RewardXP")) or 300
+				local spins = tonumber(chest:GetAttribute("RewardSpins")) or 0
+				local prof = PlayerManager.GetProfile(player)
+				if prof and spins > 0 then
+					prof.Spins += spins
+				end
+				PlayerManager.GrantCombatRewards(player, yul, xp, 0, nil, nil)
+				PlayerManager.Notify(
+					player,
+					if spins > 0
+						then string.format("★ BAÚ ARCANO ABERTO! +%d Yul | +%d XP | +%d Giro!", yul, xp, spins)
+						else string.format("✦ Baú aberto! +%d Yul | +%d XP!", yul, xp),
+					Color3.fromRGB(255, 215, 70)
+				)
+
+				local primary = chest.PrimaryPart or chest:FindFirstChildWhichIsA("BasePart", true)
+				if primary then
+					vfxRemote:FireAllClients("AnimeVFX", "Shiny-01", primary.Position, Color3.fromRGB(255, 220, 75), 1.3)
+				end
+
+				task.delay(65, function()
+					if chest.Parent then
+						chest:SetAttribute("Available", true)
+						prompt.Enabled = true
+						if hl then hl.Enabled = true end
+						for _, p in ipairs(chest:GetDescendants()) do
+							if p:IsA("BasePart") then
+								p.Transparency = 0
+							end
+						end
+					end
+				end)
+			end)
+		end
 	end
-	local live = PlayerManager.GetLive(player)
-	local comp = PlayerManager.ComputeStats(player)
-	if live then
-		live.CurrentMana = comp.MaxMana
+end
+
+-- 4. Conecta NPCs de Contratos, Torre dos Grimórios, Portais Espaciais e Treinadores!
+local questNPCRegionMap = {
+	QuestHage = "HageVillage",
+	QuestSaussy = "SaussyForest",
+	QuestDungeon = "CrystalDungeon",
+	QuestCapital = "CloverCapital",
+}
+
+for npcName, regionId in pairs(questNPCRegionMap) do
+	local pr = worldData.Prompts[npcName]
+	if pr then
+		pr.Triggered:Connect(function(player)
+			local prof = PlayerManager.GetProfile(player)
+			if prof then
+				prof.HomeRegion = regionId
+			end
+			openMenuRemote:FireClient(player, "QuestBoard", regionId)
+		end)
 	end
+end
 
-	local advanced = PlayerManager.AdvanceStory(player, "TalkNPC", "PadreOrsi", 1)
-	if not advanced then
-		PlayerManager.ShowDialogue(
-			player,
-			"Padre Orsi",
-			"Que a luz proteja você, meu filho! Sua Vida e sua Mana foram totalmente restauradas aqui na Igreja de Hage!"
-		)
+for _, dealerKey in ipairs({ "MestreDrev", "DealerCapital" }) do
+	local pr = worldData.Prompts[dealerKey]
+	if pr then
+		pr.Triggered:Connect(function(player)
+			openMenuRemote:FireClient(player, "Grimoire")
+		end)
 	end
-end)
+end
 
-worldData.Prompts.MestreDrev.Triggered:Connect(function(player)
-	openMenuRemote:FireClient(player, "Grimoire")
-end)
-
-worldData.Prompts.CapitaoYami.Triggered:Connect(function(player)
-	local advanced = PlayerManager.AdvanceStory(player, "TalkNPC", "CapitaoYami", 1)
-	if not advanced then
-		PlayerManager.ShowDialogue(
-			player,
-			"Capitão Yami Sukehiro",
-			"Não fique aí parado me encarando! Vá treinar, aumentar sua Patente e superar seus limites, garoto!"
-		)
+for _, portalKey in ipairs({ "FinralHage", "FinralCapital", "FinralShadow" }) do
+	local pr = worldData.Prompts[portalKey]
+	if pr then
+		pr.Triggered:Connect(function(player)
+			openMenuRemote:FireClient(player, "Islands")
+		end)
 	end
-end)
+end
 
-worldData.Prompts.Magna.Triggered:Connect(function(player)
-	local advanced = PlayerManager.AdvanceStory(player, "TalkNPC", "Magna", 1)
-	if not advanced then
-		PlayerManager.ShowDialogue(
-			player,
-			"Magna Swing",
-			"Hahaha! Essa Floresta de Saussy é um ótimo lugar pra esquentar os músculos com minha Magia de Fogo!"
-		)
-	end
-end)
+if worldData.Prompts.TrainerManaStep then
+	worldData.Prompts.TrainerManaStep.Triggered:Connect(function(player)
+		openMenuRemote:FireClient(player, "Trainer", "ManaStep")
+	end)
+end
+if worldData.Prompts.TrainerMereoleona then
+	worldData.Prompts.TrainerMereoleona.Triggered:Connect(function(player)
+		openMenuRemote:FireClient(player, "Trainer", "Mereoleona")
+	end)
+end
+if worldData.Prompts.CapitaoYami then
+	worldData.Prompts.CapitaoYami.Triggered:Connect(function(player)
+		local prof = PlayerManager.GetProfile(player)
+		if prof and prof.StoryChapter == 3 then
+			PlayerManager.AdvanceStoryChapter(player)
+		end
+		openMenuRemote:FireClient(player, "Trainer", "CapitaoYami")
+	end)
+end
+if worldData.Prompts.DemonDwellerAltar then
+	worldData.Prompts.DemonDwellerAltar.Triggered:Connect(function(player)
+		openMenuRemote:FireClient(player, "Trainer", "DemonDweller")
+	end)
+end
 
-worldData.Prompts.Luck.Triggered:Connect(function(player)
-	local advanced = PlayerManager.AdvanceStory(player, "TalkNPC", "Luck", 1)
-	if not advanced then
-		PlayerManager.ShowDialogue(
-			player,
-			"Luck Voltia",
-			"Lá no fundo da Masmorra tem inimigos super fortes do Reino Diamond! Vai lá lutar com eles!"
-		)
-	end
-end)
-
-worldData.Prompts.MercadorReal.Triggered:Connect(function(player)
-	openMenuRemote:FireClient(player, "RankShop")
-end)
-
-worldData.Prompts.Finral.Triggered:Connect(function(player)
-	openMenuRemote:FireClient(player, "Portals")
-end)
-
--- 4. Spawna todos os inimigos e vilões pelas 6 regiões
+-- 5. Spawna todos os Clusters de Inimigos e Raid Bosses!
 for enemyId, coords in pairs(worldData.EnemySpawns) do
 	for _, pos in ipairs(coords) do
 		EnemyAI.SpawnLoop(enemyId, pos)
 	end
 end
 
--- 5. Sorteio ponderado de Grimórios
-local function rollGrimoireId(): string
-	local totalWeight = 0
-	for _, id in ipairs(Config.GrimoireOrder) do
-		totalWeight += Config.Grimoires[id].Weight
+-- 6. Inputs de Combate, Troca de Slot [1-4], Mana Skin [J], Ki [H] e Voo [F]
+combatRemote.OnServerEvent:Connect(function(player, action: string, arg1: any, arg2: any)
+	local prof = PlayerManager.GetProfile(player)
+	local live = PlayerManager.GetLive(player)
+	if not prof or not live then
+		return
 	end
-	local pick = math.random() * totalWeight
+
+	if action == "SelectSlot" and type(arg1) == "number" then
+		local slot = math.clamp(math.floor(arg1), 1, 4)
+		live.ActiveSlot = slot
+		live.ComboCount = 0
+		if slot == 4 then
+			live.FlightActive = true
+		elseif live.FlightActive and slot ~= 2 then
+			live.FlightActive = false
+		end
+		PlayerManager.RefreshCharacterVisuals(player)
+		PlayerManager.SyncClient(player)
+
+	elseif action == "BasicAttack" then
+		local aim = if typeof(arg1) == "Vector3" then arg1 else nil
+		SpellSystem.BasicAttack(player, aim)
+
+	elseif action == "CastSkill" and type(arg1) == "string" then
+		local aim = if typeof(arg2) == "Vector3" then arg2 else nil
+		SpellSystem.CastSkill(player, arg1, aim)
+
+	elseif action == "Transform" then
+		SpellSystem.ActivateTransform(player)
+
+	elseif action == "ToggleManaSkin" then
+		if not prof.HasManaSkin then
+			PlayerManager.Notify(player, "Aprenda Mana Skin [J] com Mereoleona na Ilha de Saussy!", Color3.fromRGB(255, 140, 85))
+			return
+		end
+		live.ManaSkinActive = not live.ManaSkinActive
+		PlayerManager.RefreshCharacterVisuals(player)
+		PlayerManager.Notify(
+			player,
+			if live.ManaSkinActive then "⚡ MANA SKIN ATIVADA! (+22% Dano & Defesa)" else "Mana Skin desativada.",
+			Color3.fromRGB(95, 220, 255)
+		)
+		PlayerManager.SyncClient(player)
+
+	elseif action == "ToggleKi" then
+		if not prof.HasKiSensing then
+			PlayerManager.Notify(player, "Aprenda Sentido de Ki [H] com o Capitão Yami no QG dos Touros Negros!", Color3.fromRGB(190, 120, 255))
+			return
+		end
+		live.KiActive = not live.KiActive
+		PlayerManager.Notify(
+			player,
+			if live.KiActive then string.format("👁 SENTIDO DE KI ATIVADO! (%d Esquivas)", live.KiDodgesLeft) else "Sentido de Ki desativado.",
+			Color3.fromRGB(190, 120, 255)
+		)
+		PlayerManager.SyncClient(player)
+
+	elseif action == "SetFlight" and type(arg1) == "boolean" then
+		if arg1 and live.ActiveSlot == 2 and prof.GrimoireId then
+			local grim = Config.Grimoires[prof.GrimoireId]
+			local mast = PlayerManager.GetMastery(prof, "Grimoire", prof.GrimoireId).Level
+			if grim and mast < grim.FlightMasteryReq then
+				PlayerManager.Notify(player, string.format("Voo do Grimório requer Maestria %d! (Use [4] Vassoura Mágica grátis!)", grim.FlightMasteryReq), Color3.fromRGB(255, 150, 95))
+				return
+			end
+		end
+		live.FlightActive = arg1
+		PlayerManager.RefreshCharacterVisuals(player)
+		PlayerManager.SyncQuickAttributes(player, PlayerManager.ComputeStats(player).MaxEnergy, PlayerManager.ComputeStats(player).AirJumps)
+
+	elseif action == "Sprint" and type(arg1) == "boolean" then
+		live.IsSprinting = arg1
+		PlayerManager.RefreshMovementSpeed(player)
+	end
+end)
+
+-- 7. Sorteio Gacha Ponderado
+local function rollGrimoireId(): string
+	local total = 0
+	for _, id in ipairs(Config.GrimoireOrder) do
+		total += Config.Grimoires[id].Weight
+	end
+	local pick = math.random() * total
 	local acc = 0
 	for _, id in ipairs(Config.GrimoireOrder) do
 		acc += Config.Grimoires[id].Weight
@@ -133,174 +265,270 @@ local function rollGrimoireId(): string
 			return id
 		end
 	end
-	return "Wind"
+	return "Fire"
 end
 
--- 6. Eventos de Combate e Movimento (Cliente -> Servidor)
-combatRemote.OnServerEvent:Connect(function(player, action: string, arg1: any, arg2: any)
-	if action == "BasicAttack" then
-		SpellSystem.BasicAttack(player)
-	elseif action == "CastSpell" and type(arg1) == "string" then
-		local aimPos = if typeof(arg2) == "Vector3" then arg2 else nil
-		SpellSystem.CastSpell(player, arg1, aimPos)
-	elseif action == "Transform" then
-		SpellSystem.ActivateTransform(player)
-	elseif action == "Block" and type(arg1) == "boolean" then
-		SpellSystem.SetBlocking(player, arg1)
-	elseif action == "Sprint" and type(arg1) == "boolean" then
-		local live = PlayerManager.GetLive(player)
-		if live then
-			live.IsSprinting = arg1
-			PlayerManager.RefreshMovementSpeed(player)
-		end
-	end
-end)
-
--- 7. Ações dos Menus (Grimório, Atributos, Patente, Loja e Portais)
+-- 8. Ações de Menu (Gacha, Estoque Direto, Quests, Atributos, Treinadores, Inventário e Ilhas)
 menuActionRemote.OnServerEvent:Connect(function(player, action: string, arg1: any, arg2: any)
 	local prof = PlayerManager.GetProfile(player)
-	if not prof then
+	local live = PlayerManager.GetLive(player)
+	if not prof or not live then
 		return
 	end
 
-	-- GIRAR / DESPERTAR GRIMÓRIO
 	if action == "SpinGrimoire" then
 		local useYul = arg1 == true
+		local spinCost = Config.GetSpinCostYul(prof.Level)
 		if not useYul then
 			if prof.Spins <= 0 then
-				PlayerManager.Notify(player, "Você não tem Giros! Ganhe na História ou gire com Yul.", Color3.fromRGB(255, 115, 115))
+				PlayerManager.Notify(player, "Sem Giros! Abra Baús Arcanos, derrote Bosses ou gire com Yul!", Color3.fromRGB(255, 115, 115))
 				return
 			end
 			prof.Spins -= 1
 		else
-			if prof.Yul < Config.SpinCostYul then
-				PlayerManager.Notify(player, "Yul insuficiente para girar Grimório!", Color3.fromRGB(255, 115, 115))
+			if prof.Yul < spinCost then
+				PlayerManager.Notify(player, string.format("Precisa de %d Yul para girar!", spinCost), Color3.fromRGB(255, 115, 115))
 				return
 			end
-			prof.Yul -= Config.SpinCostYul
+			prof.Yul -= spinCost
 		end
 
-		local rolledId = rollGrimoireId()
-		local grim = Config.Grimoires[rolledId]
-		prof.GrimoireId = rolledId
-		prof.UnlockedGrimoires[rolledId] = true
-
-		local live = PlayerManager.GetLive(player)
-		if live then
-			live.TransformActive = false
-		end
+		local rolled = rollGrimoireId()
+		local grim = Config.Grimoires[rolled]
+		prof.GrimoireId = rolled
+		prof.UnlockedGrimoires[rolled] = true
+		prof.HasPickedStarter = true
+		PlayerManager.GetMastery(prof, "Grimoire", rolled)
+		live.TransformActive = false
+		live.ActiveSlot = 2
 
 		PlayerManager.RefreshCharacterVisuals(player)
-		PlayerManager.AdvanceStory(player, "AwakenGrimoire", rolledId, 1)
 		PlayerManager.Notify(
 			player,
-			string.format("DESPERTOU: %s [%s — %d Folhas]!", grim.Name, grim.Rarity, grim.CloverLeaves),
+			string.format("♣ CERIMÔNIA DOS GRIMÓRIOS: Despertou %s [%s — %d Folhas]!", grim.Name, grim.Rarity, grim.CloverLeaves),
 			grim.PrimaryColor
 		)
-		PlayerManager.SyncClient(player)
+		if prof.StoryChapter == 1 then
+			PlayerManager.AdvanceStoryChapter(player)
+		else
+			PlayerManager.SyncClient(player)
+		end
 
-	-- EQUIPAR UM GRIMÓRIO JÁ DESBLOQUEADO NA COLEÇÃO
-	elseif action == "EquipUnlockedGrimoire" and type(arg1) == "string" then
+	elseif action == "PickStarterGrimoire" and type(arg1) == "string" then
 		local grim = Config.Grimoires[arg1]
-		if not grim or not prof.UnlockedGrimoires[arg1] then
+		if not grim or not grim.StarterPick or prof.HasPickedStarter then
 			return
+		end
+		prof.HasPickedStarter = true
+		prof.GrimoireId = arg1
+		prof.UnlockedGrimoires[arg1] = true
+		PlayerManager.GetMastery(prof, "Grimoire", arg1)
+		live.TransformActive = false
+		live.ActiveSlot = 2
+		PlayerManager.RefreshCharacterVisuals(player)
+		PlayerManager.Notify(
+			player,
+			string.format("♣ GRIMÓRIO DESPERTADO: %s [%d Folhas]!", grim.Name, grim.CloverLeaves),
+			grim.PrimaryColor
+		)
+		if prof.StoryChapter == 1 then
+			PlayerManager.AdvanceStoryChapter(player)
+		else
+			PlayerManager.SyncClient(player)
+		end
+
+	elseif action == "BuyOrEquipGrimoire" and type(arg1) == "string" then
+		local grim = Config.Grimoires[arg1]
+		if not grim then
+			return
+		end
+		if not prof.UnlockedGrimoires[arg1] then
+			if prof.Yul < grim.DealerPrice then
+				PlayerManager.Notify(player, string.format("Yul insuficiente! Custa %d Yul no Estoque.", grim.DealerPrice), Color3.fromRGB(255, 115, 115))
+				return
+			end
+			prof.Yul -= grim.DealerPrice
+			prof.UnlockedGrimoires[arg1] = true
+			PlayerManager.Notify(player, "★ Comprou no Estoque Real: " .. grim.Name .. "!", grim.PrimaryColor)
+		else
+			PlayerManager.Notify(player, "Equipou da Coleção: " .. grim.Name, grim.PrimaryColor)
 		end
 		prof.GrimoireId = arg1
-		local live = PlayerManager.GetLive(player)
-		if live then
-			live.TransformActive = false
-		end
+		PlayerManager.GetMastery(prof, "Grimoire", arg1)
+		live.TransformActive = false
+		live.ActiveSlot = 2
 		PlayerManager.RefreshCharacterVisuals(player)
-		PlayerManager.Notify(player, "Equipou da Coleção: " .. grim.Name, grim.PrimaryColor)
 		PlayerManager.SyncClient(player)
 
-	-- DISTRIBUIR PONTOS DE ATRIBUTO
-	elseif action == "AddStat" and type(arg1) == "string" then
-		local amount = if type(arg2) == "number" then math.floor(math.clamp(arg2, 1, 25)) else 1
-		if (prof.Stats :: any)[arg1] == nil or prof.StatPoints <= 0 then
+	elseif action == "AcceptQuest" and type(arg1) == "string" then
+		local q = Config.QuestsById[arg1]
+		if not q then
 			return
 		end
-		local spend = math.min(prof.StatPoints, amount)
-		prof.StatPoints -= spend
-		local stats = prof.Stats :: any
-		stats[arg1] += spend
+		if prof.Level < q.MinLevel then
+			PlayerManager.Notify(player, string.format("Requer Nível %d para esta missão!", q.MinLevel), Color3.fromRGB(255, 120, 105))
+			return
+		end
+		prof.ActiveQuestId = q.Id
+		prof.QuestProgress = 0
+		PlayerManager.Notify(player, "📜 Missão Aceita: " .. q.Title, Color3.fromRGB(115, 245, 155))
 		PlayerManager.SyncClient(player)
 
-	-- RESETAR ATRIBUTOS
+	elseif action == "AbandonQuest" then
+		prof.ActiveQuestId = nil
+		prof.QuestProgress = 0
+		PlayerManager.SyncClient(player)
+
+	elseif action == "AddStat" and type(arg1) == "string" then
+		local amt = if type(arg2) == "number" then math.clamp(math.floor(arg2), 1, 100) else 1
+		local st = prof.Stats :: any
+		if st[arg1] == nil or prof.StatPoints <= 0 or st[arg1] >= Config.MaxStatLevel then
+			return
+		end
+		local spend = math.min(prof.StatPoints, amt, Config.MaxStatLevel - st[arg1])
+		prof.StatPoints -= spend
+		st[arg1] += spend
+		PlayerManager.SyncClient(player)
+
 	elseif action == "ResetStats" then
 		if prof.Yul < Config.StatResetCostYul then
-			PlayerManager.Notify(player, "Precisa de " .. tostring(Config.StatResetCostYul) .. " Yul para resetar atributos!", Color3.fromRGB(255, 115, 115))
+			PlayerManager.Notify(player, string.format("Precisa de %d Yul para resetar atributos!", Config.StatResetCostYul), Color3.fromRGB(255, 115, 115))
 			return
 		end
 		prof.Yul -= Config.StatResetCostYul
-		local totalInvested = (prof.Stats.STR - 1) + (prof.Stats.MAG - 1) + (prof.Stats.MANA - 1) + (prof.Stats.VIT - 1) + (prof.Stats.AGI - 1)
-		prof.Stats = { STR = 1, MAG = 1, MANA = 1, VIT = 1, AGI = 1 }
-		prof.StatPoints += math.max(0, totalInvested)
-		PlayerManager.Notify(player, "Atributos resetados com sucesso!", Color3.fromRGB(130, 235, 255))
+		local total = (prof.Stats.Melee - 1) + (prof.Stats.Defense - 1) + (prof.Stats.Sword - 1) + (prof.Stats.Grimoire - 1)
+		prof.Stats = { Melee = 1, Defense = 1, Sword = 1, Grimoire = 1 }
+		prof.StatPoints += math.max(0, total)
+		PlayerManager.Notify(player, "Atributos resetados!", Color3.fromRGB(120, 235, 255))
 		PlayerManager.SyncClient(player)
 
-	-- PROMOVER PATENTE DE CAVALEIRO MÁGICO
-	elseif action == "PromoteRank" then
-		local nextIdx = prof.RankIndex + 1
-		local nextRank = Config.Ranks[nextIdx]
-		if not nextRank then
-			PlayerManager.Notify(player, "Você já alcançou o posto supremo de Rei Mago!", Color3.fromRGB(255, 220, 75))
+	elseif action == "EquipOrBuySword" and type(arg1) == "string" then
+		local sw = Config.Swords[arg1]
+		if not sw then
 			return
 		end
-		if prof.Level < nextRank.MinLevel or prof.MeritStars < nextRank.RequiredStars then
-			PlayerManager.Notify(
-				player,
-				string.format("Requisitos: Nv. %d e %d★ Estrelas de Mérito!", nextRank.MinLevel, nextRank.RequiredStars),
-				Color3.fromRGB(255, 125, 110)
-			)
+		if not prof.OwnedSwords[arg1] then
+			if sw.Price <= 0 then
+				PlayerManager.Notify(player, "Obtido por Drop: " .. sw.SourceText, Color3.fromRGB(255, 185, 85))
+				return
+			end
+			if prof.Yul < sw.Price then
+				PlayerManager.Notify(player, string.format("Precisa de %d Yul!", sw.Price), Color3.fromRGB(255, 115, 115))
+				return
+			end
+			prof.Yul -= sw.Price
+			prof.OwnedSwords[arg1] = true
+		end
+		prof.EquippedSword = arg1
+		PlayerManager.GetMastery(prof, "Sword", arg1)
+		live.ActiveSlot = 3
+		PlayerManager.RefreshCharacterVisuals(player)
+		PlayerManager.Notify(player, "⚔ Espada Equipada: " .. sw.Name, sw.EdgeColor)
+		PlayerManager.SyncClient(player)
+
+	elseif action == "EquipOrBuyStyle" and type(arg1) == "string" then
+		local st = Config.FightingStyles[arg1]
+		if not st then
 			return
 		end
-		prof.RankIndex = nextIdx
-		PlayerManager.AdvanceStory(player, "ReachRank", tostring(nextIdx), 1)
+		if not prof.OwnedStyles[arg1] then
+			if prof.Yul < st.Price then
+				PlayerManager.Notify(player, string.format("Precisa de %d Yul para aprender %s!", st.Price, st.Name), Color3.fromRGB(255, 115, 115))
+				return
+			end
+			prof.Yul -= st.Price
+			prof.OwnedStyles[arg1] = true
+		end
+		prof.EquippedStyle = arg1
+		PlayerManager.GetMastery(prof, "Style", arg1)
+		live.ActiveSlot = 1
+		PlayerManager.RefreshCharacterVisuals(player)
+		PlayerManager.Notify(player, "🥊 Estilo de Luta Equipado: " .. st.Name, st.Color)
+		PlayerManager.SyncClient(player)
+
+	elseif action == "EquipOrBuyAccessory" and type(arg1) == "string" then
+		local ac = Config.Accessories[arg1]
+		if not ac then
+			return
+		end
+		if not prof.OwnedAccessories[arg1] then
+			if not ac.Price or ac.Price <= 0 then
+				PlayerManager.Notify(player, "Obtido por Drop: " .. ac.SourceText, Color3.fromRGB(255, 185, 85))
+				return
+			end
+			if prof.Yul < ac.Price then
+				PlayerManager.Notify(player, string.format("Precisa de %d Yul!", ac.Price), Color3.fromRGB(255, 115, 115))
+				return
+			end
+			prof.Yul -= ac.Price
+			prof.OwnedAccessories[arg1] = true
+		end
+		prof.EquippedAccessory = if prof.EquippedAccessory == arg1 then nil else arg1
 		PlayerManager.Notify(
 			player,
-			string.format("PROMOVIDO A %s! (Poder %.2fx)", string.upper(nextRank.Name), nextRank.PowerMult),
-			nextRank.Color
+			if prof.EquippedAccessory then ("🧥 Manto Equipado: " .. ac.Name) else "Acessório removido.",
+			ac.Color
 		)
 		PlayerManager.SyncClient(player)
 
-	-- COMPRAR / EQUIPAR ARMA OU ARTEFATO
-	elseif action == "BuyOrEquipArtifact" and type(arg1) == "string" then
-		local art = Config.ArtifactsById[arg1]
-		if not art then
-			return
-		end
-		if prof.OwnedArtifacts[arg1] then
-			prof.EquippedArtifact = arg1
+	elseif action == "LearnUniversal" and type(arg1) == "string" then
+		if arg1 == "ManaSkin" then
+			if prof.HasManaSkin then
+				PlayerManager.Notify(player, "Você já domina Mana Skin! Aperte [J]!", Color3.fromRGB(100, 230, 255))
+				return
+			end
+			local cost = Config.UniversalAbilities.ManaSkin.Price
+			if prof.Yul < cost then
+				PlayerManager.Notify(player, string.format("Precisa de %d Yul!", cost), Color3.fromRGB(255, 115, 115))
+				return
+			end
+			prof.Yul -= cost
+			prof.HasManaSkin = true
+			live.ManaSkinActive = true
 			PlayerManager.RefreshCharacterVisuals(player)
-			PlayerManager.Notify(player, "Equipou: " .. art.Name, art.Color)
-			PlayerManager.SyncClient(player)
-			return
+			PlayerManager.Notify(player, "🔥 APRENDEU MANA SKIN! Ative/desative com [J]!", Color3.fromRGB(95, 225, 255))
+		elseif arg1 == "KiSensing" then
+			if prof.HasKiSensing then
+				PlayerManager.Notify(player, "Você já domina Sentido de Ki! Aperte [H]!", Color3.fromRGB(190, 120, 255))
+				return
+			end
+			local cost = Config.UniversalAbilities.KiSensing.Price
+			if prof.Yul < cost then
+				PlayerManager.Notify(player, string.format("Precisa de %d Yul!", cost), Color3.fromRGB(255, 115, 115))
+				return
+			end
+			prof.Yul -= cost
+			prof.HasKiSensing = true
+			live.KiActive = true
+			live.KiDodgesLeft = Config.UniversalAbilities.KiSensing.MaxDodges
+			PlayerManager.Notify(player, "👁 APRENDEU SENTIDO DE KI! Esquiva automática [H] ativada!", Color3.fromRGB(190, 120, 255))
+		elseif arg1 == "ManaStep" then
+			if prof.HasManaStep then
+				PlayerManager.Notify(player, "Você já domina os 6 Passos de Mana no ar!", Color3.fromRGB(120, 255, 175))
+				return
+			end
+			local cost = Config.UniversalAbilities.ManaStep.Price
+			if prof.Yul < cost then
+				PlayerManager.Notify(player, string.format("Precisa de %d Yul!", cost), Color3.fromRGB(255, 115, 115))
+				return
+			end
+			prof.Yul -= cost
+			prof.HasManaStep = true
+			PlayerManager.Notify(player, "✦ APRENDEU PASSO DE MANA! Agora você tem 6 pulos no ar!", Color3.fromRGB(120, 255, 175))
 		end
-		if prof.Yul < art.Price then
-			PlayerManager.Notify(player, "Yul insuficiente para " .. art.Name, Color3.fromRGB(255, 115, 115))
-			return
-		end
-		prof.Yul -= art.Price
-		prof.OwnedArtifacts[arg1] = true
-		prof.EquippedArtifact = arg1
-		PlayerManager.RefreshCharacterVisuals(player)
-		PlayerManager.Notify(player, "Comprou e equipou: " .. art.Name .. "!", art.Color)
 		PlayerManager.SyncClient(player)
 
-	-- PORTAL ESPACIAL DE FINRAL (Viagem Rápida)
-	elseif action == "TeleportPortal" and type(arg1) == "string" then
-		for _, p in ipairs(Config.Portals) do
-			if p.Id == arg1 then
-				if prof.Level < p.MinLevel then
-					PlayerManager.Notify(player, "Nível mínimo para este portal: Nv. " .. tostring(p.MinLevel), Color3.fromRGB(255, 120, 110))
-					return
-				end
+	elseif action == "TravelRegion" and type(arg1) == "string" then
+		for _, reg in ipairs(Config.Regions) do
+			if reg.Id == arg1 then
 				local char = player.Character
 				local root = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
 				if root then
-					root.CFrame = CFrame.new(p.Position)
-					PlayerManager.Notify(player, "Magia Espacial de Finral → " .. p.Name, Color3.fromRGB(185, 125, 255))
+					prof.HomeRegion = reg.Id
+					root.CFrame = CFrame.new(reg.SpawnPos + Vector3.new(0, 3, 0))
+					vfxRemote:FireAllClients("AnimeVFX", "Portal-01", reg.SpawnPos, Color3.fromRGB(185, 120, 255), 1.6)
+					PlayerManager.Notify(player, "🌀 Portal de Finral → " .. reg.Name, reg.Color)
+					PlayerManager.SyncClient(player)
 				end
 				return
 			end
@@ -308,7 +536,6 @@ menuActionRemote.OnServerEvent:Connect(function(player, action: string, arg1: an
 	end
 end)
 
--- 8. Ciclo de vida dos jogadores
 Players.PlayerAdded:Connect(PlayerManager.LoadPlayer)
 for _, plr in ipairs(Players:GetPlayers()) do
 	task.spawn(PlayerManager.LoadPlayer, plr)

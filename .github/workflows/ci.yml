@@ -1,0 +1,74 @@
+name: CI — Qualidade, Luau, Rojo e Segurança
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-project:
+    name: Validar Testes, Compilação Luau (--!strict) e Build Rojo
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Executar suíte de testes automatizados (unittest)
+        run: python -m unittest discover -s tests -v
+
+      - name: Validar empacotador XML standalone (build_rbxlx.py --check)
+        run: python build_rbxlx.py --check
+
+      - name: Instalar compilador oficial Luau (0.751) e compilar todos os scripts
+        run: |
+          curl -fsSL -o /tmp/luau.zip https://github.com/luau-lang/luau/releases/download/0.751/luau-ubuntu.zip
+          unzip -q /tmp/luau.zip -d /tmp/luau
+          chmod +x /tmp/luau/luau-compile
+          for f in src/shared/*.luau src/server/*.luau src/client/*.luau; do
+            echo "Compilando $f ..."
+            /tmp/luau/luau-compile --binary "$f" > /dev/null
+          done
+
+      - name: Instalar Rojo oficial (v7.8.1) e validar build do DataModel
+        run: |
+          curl -fsSL -o /tmp/rojo.zip https://github.com/rojo-rbx/rojo/releases/download/v7.8.1/rojo-7.8.1-linux-x86_64.zip
+          unzip -q /tmp/rojo.zip -d /tmp/rojo
+          chmod +x /tmp/rojo/rojo
+          /tmp/rojo/rojo build default.project.json -o /tmp/DarkLeaf_rojo.rbxlx
+
+  editorconfig-check:
+    name: Validar EditorConfig
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar editorconfig-checker
+        uses: editorconfig-checker/action-editorconfig-checker@v2
+
+      - name: Checar formatação (.editorconfig)
+        run: editorconfig-checker -exclude "^DarkLeaf\.rbxlx$"
+
+  secret-scan:
+    name: Scan de Segredos (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Rodar Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
